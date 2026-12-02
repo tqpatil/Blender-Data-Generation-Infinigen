@@ -811,6 +811,7 @@ def render_house_tour(
     planner_debug: bool = False,
     actor_locomotion: str = "auto",
     walk_speed_mps: float | None = None,
+    max_actors: int = 4,
 ) -> dict:
     """BVH-safe Mixamo tour of WholeHouse blend; 1 cam, denser path for 15fps clips."""
     import os
@@ -889,7 +890,7 @@ def render_house_tour(
         "--seed",
         str(actor_seed),
         "--max-actors",
-        "4",
+        str(max(0, min(int(max_actors), 4))),
         "--max-per-room",
         "2",
         "--engine",
@@ -1088,6 +1089,7 @@ def main(
     cpus: int = 0,
     gpus: int = 0,
     base_seed: int = -1,
+    max_actors: int = 4,
 ):
     frames = max(2, min(int(frames), 240))
     res = max(256, min(int(res), 768))
@@ -1253,6 +1255,7 @@ def main(
                     planner_debug=planner_debug,
                     actor_locomotion=loco,
                     walk_speed_mps=walk_override,
+                    max_actors=int(max_actors),
                 )
                 for s in batch
             ]
@@ -1441,6 +1444,7 @@ def main(
             planner_debug=planner_debug,
             actor_locomotion=loco,
             walk_speed_mps=walk_override,
+            max_actors=int(max_actors),
         )
         eevee_summary = _finish(eevee_packed)
         cycles_packed = render_house_tour.remote(
@@ -1458,6 +1462,7 @@ def main(
             planner_debug=planner_debug,
             actor_locomotion=loco,
             walk_speed_mps=walk_override,
+            max_actors=int(max_actors),
         )
         cycles_summary = _finish(cycles_packed)
         out = {
@@ -1489,5 +1494,6 @@ def main(
         planner_debug=planner_debug,
         actor_locomotion=loco,
         walk_speed_mps=walk_override,
+        max_actors=int(max_actors),
     )
     _finish(packed)
