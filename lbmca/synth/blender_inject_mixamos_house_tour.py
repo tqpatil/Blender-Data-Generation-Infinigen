@@ -1,0 +1,1393 @@
+"""Inject Mixamo actors into an official Infinigen house_tour .blend.
+
+Placement rules:
+- Stay off furniture/walls (BVH clearance, Inf1-scale radius).
+- Stay off the camera trajectory by >= min_cam_dist.
+- Prefer spots *beside* the path (lateral offset) so they appear on-screen.
+- Walks use clearance-validated open-space home↔away chords (not cam-offset).
+- Emotes/locos are randomly resampled + yaw-oriented until collision-free.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+
+def _parse(argv=None):
+    argv = argv if argv is not None else sys.argv
+    argv = argv[argv.index("--") + 1 :] if "--" in argv else argv[1:]
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--blend", required=True)
+    ap.add_argument("--out-blend", required=True)
+    ap.add_argument("--mixamo-dir", required=True)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--frames", type=int, nargs=2, default=(1, 240))
+    ap.add_argument("--max-actors", type=int, default=8)
+    ap.add_argument("--max-per-room", type=int, default=2)
+    ap.add_argument("--min-cam-dist", type=float, default=1.6)
+    ap.add_argument("--max-cam-dist", type=float, default=2.8)
+    ap.add_argument(
+        "--walk-speed-mps",
+        type=float,
+        default=0.72,
+        help="Root travel speed for Mixamo patrol walks (m/s)",
+    )
+    ap.add_argument(
+        "--enable-walks",
+        action="store_true",
+        default=True,
+        help="Bake clearance-safe walk chords (default on)",
+    )
+    ap.add_argument(
+        "--no-enable-walks",
+        action="store_false",
+        dest="enable_walks",
+        help="Stand/emote only",
+    )
+    ap.add_argument("--resample-tries", type=int, default=32)
+    ap.add_argument("--meta-out", default="")
+    return ap.parse_args(argv)
+
+
+def _camera_trajectory(
+    frame_start: int, frame_end: int, step: int = 1, *, thin_m: float | None = 0.35
+):
+    """Return list of (x, y, z, yaw_forward[, frame]) along the animated camera."""
+    import bpy
+
+    cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
+    if not cams:
+        return []
+    cam = next((o for o in cams if o.name == "Camera"), cams[0])
+    pts = []
+    scene = bpy.context.scene
+    for f in range(int(frame_start), int(frame_end) + 1, max(1, int(step))):
+        scene.frame_set(f)
+        bpy.context.view_layer.update()
+        mw = cam.matrix_world
+        loc = mw.translation
+        forward = mw.to_3x3() @ __import__("mathutils").Vector((0.0, 0.0, -1.0))
+        yaw = math.atan2(float(forward.y), float(forward.x))
+        pts.append((float(loc.x), float(loc.y), float(loc.z), float(yaw), int(f)))
+    if thin_m is None or thin_m <= 0:
+        return pts
+    out = []
+    for p in pts:
+        if not out or math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) > float(thin_m):
+            out.append(p)
+    return out
+
+
+def _offset_xy(x: float, y: float, yaw: float, side: float, dist: float, ahead: float = 0.8):
+    fx, fy = math.cos(yaw), math.sin(yaw)
+    lx, ly = -fy, fx
+    return (
+        x + side * lx * dist + fx * ahead,
+        y + side * ly * dist + fy * ahead,
+    )
+
+
+def _dist_to_polyline(x: float, y: float, poly) -> float:
+    if not poly:
+        return 1e9
+    best = 1e9
+    for i, (ax, ay, *_rest) in enumerate(poly):
+        best = min(best, math.hypot(x - ax, y - ay))
+        if i + 1 >= len(poly):
+            continue
+        bx, by = poly[i + 1][0], poly[i + 1][1]
+        abx, aby = bx - ax, by - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 < 1e-8:
+            continue
+        t = max(0.0, min(1.0, ((x - ax) * abx + (y - ay) * aby) / ab2))
+        px, py = ax + t * abx, ay + t * aby
+        best = min(best, math.hypot(x - px, y - py))
+    return best
+
+
+def _is_mixamo_material(mat) -> bool:
+    name = (mat.name or "").lower()
+    if any(
+        k in name
+        for k in (
+            "alpha_",
+            "ch0",
+            "ch1",
+            "ch2",
+            "ch3",
+            "ch4",
+            "ch5",
+            "ch6",
+            "body",
+            "joint",
+            "eyelash",
+            "mixamo",
+            "skin",
+            "hair",
+        )
+    ):
+        return True
+    if mat.use_nodes and mat.node_tree is not None:
+        return any(n.type == "NORMAL_MAP" for n in mat.node_tree.nodes)
+    return False
+
+
+def _sanitize_mixamo_materials() -> int:
+    """Replace Mixamo FBX graphs with simple UV+Principled (Infinigen-safe)."""
+    import bpy
+
+    n_fixed = 0
+    for mat in bpy.data.materials:
+        if not mat or not _is_mixamo_material(mat):
+            continue
+        mat.use_nodes = True
+        nt = mat.node_tree
+        base_rgb = (0.55, 0.45, 0.38, 1.0)
+        base_img = None
+        for node in nt.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                sock = node.inputs.get("Base Color")
+                if sock is not None and sock.is_linked:
+                    from_node = sock.links[0].from_node
+                    if from_node.type == "TEX_IMAGE" and from_node.image is not None:
+                        base_img = from_node.image
+                elif sock is not None:
+                    try:
+                        base_rgb = tuple(sock.default_value)
+                    except Exception:
+                        pass
+            if node.type == "TEX_IMAGE" and node.image is not None and base_img is None:
+                base_img = node.image
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (0, 0)
+        out.location = (250, 0)
+        if base_img is not None:
+            tex = nt.nodes.new("ShaderNodeTexImage")
+            tex.image = base_img
+            tex.location = (-450, 0)
+            uv = nt.nodes.new("ShaderNodeUVMap")
+            uv.location = (-650, 0)
+            nt.links.new(uv.outputs["UV"], tex.inputs["Vector"])
+            nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        else:
+            bsdf.inputs["Base Color"].default_value = base_rgb
+        nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        n_fixed += 1
+    return n_fixed
+
+
+def _candidate_spots(traj, min_d: float, max_d: float, stride: int = 4):
+    """Lateral (+ slight forward) offsets so actors sit in the walking FOV."""
+    spots = []
+    for i in range(0, len(traj), max(1, stride)):
+        x, y, z, yaw = traj[i][0], traj[i][1], traj[i][2], traj[i][3]
+        fx, fy = math.cos(yaw), math.sin(yaw)
+        lx, ly = -fy, fx
+        for side in (-1.0, 1.0):
+            for dist in (min_d + 0.1, 0.5 * (min_d + max_d), max_d - 0.1):
+                for ahead in (0.4, 1.0, 1.6):
+                    spots.append(
+                        (
+                            x + side * lx * dist + fx * ahead,
+                            y + side * ly * dist + fy * ahead,
+                            z,
+                            yaw + side * (math.pi * 0.85),
+                            side,
+                            dist,
+                            ahead,
+                            i,
+                        )
+                    )
+    return spots
+
+
+def _delete_actor(arm, meshes, root=None) -> None:
+    import bpy
+
+    for m in list(meshes or []):
+        try:
+            if m is not None and m.name in bpy.data.objects:
+                bpy.data.objects.remove(m, do_unlink=True)
+        except Exception:
+            pass
+    try:
+        if arm is not None and arm.name in bpy.data.objects:
+            bpy.data.objects.remove(arm, do_unlink=True)
+    except Exception:
+        pass
+    try:
+        if root is not None and root.name in bpy.data.objects:
+            bpy.data.objects.remove(root, do_unlink=True)
+    except Exception:
+        pass
+
+
+def _is_cyclic_walk_clip(path: Path) -> bool:
+    """True for cyclic stroll clips — not transition / turn / run variants."""
+    stem = path.stem.lower().replace("_", " ").replace("-", " ")
+    bad = (
+        "from standing",
+        "to stop",
+        "to standing",
+        "turn",
+        "strafe",
+        "roll",
+        "run",
+        "jog",
+        "sprint",
+        "jump",
+        "crawl",
+        "crouch",
+        "backwards",
+        "backward",
+        "change direction",
+        "against object",
+        "silly",
+    )
+    if any(b in stem for b in bad):
+        return False
+    good = ("walking", "walk ", " walk", "ybot walking")
+    if stem in {"walking", "ybot walking", "ybot_walking"}:
+        return True
+    return any(g in stem for g in good) or stem.endswith("walk")
+
+
+def _is_standing_emote_clip(path: Path) -> bool:
+    """Standing in-place gestures only — never locomotion / translation clips."""
+    stem = path.stem.lower().replace("_", " ").replace("-", " ")
+    bad = (
+        "sit",
+        "seated",
+        "lying",
+        "lie ",
+        "prone",
+        "kneel",
+        "crouch",
+        "crawl",
+        "swim",
+        "sleep",
+        "fall",
+        "death",
+        "plank",
+        "push up",
+        "pushup",
+        # Locomotion / root-travel — those belong to the walker role.
+        "walk",
+        "walking",
+        "run",
+        "running",
+        "jog",
+        "sprint",
+        "strafe",
+        "loco",
+        "locomotion",
+        "march",
+        "trot",
+        "pace",
+        "step forward",
+        "steps forward",
+        "moving",
+        "shuffle",
+        "jump",
+        "hop",
+        "leap",
+        "dance",
+        "flip",
+        "punch",
+        "kick",
+        "uppercut",
+        "combat",
+        "attack",
+        "hit reaction",
+        "hit to",
+        "rifle",
+        "sword",
+        "death",
+        "injured",
+    )
+    return not any(b in stem for b in bad)
+
+
+def _chord_clear(
+    sx: float,
+    sy: float,
+    tx: float,
+    ty: float,
+    z_hit: float,
+    *,
+    traj,
+    min_d: float,
+    max_d: float,
+    used_xy,
+    clearance_ok,
+    segment_clear,
+    floor_hit_ok,
+    radius: float,
+) -> bool:
+    dist = math.hypot(tx - sx, ty - sy)
+    if dist < 0.65 or dist > 8.5:
+        return False
+    d_end = _dist_to_polyline(tx, ty, traj)
+    # Stay near corridor but allow deeper into open room interiors.
+    if d_end < min_d * 0.35 or d_end > max_d + 3.2:
+        return False
+    if any(math.hypot(tx - px, ty - py) < 1.15 for px, py in used_xy):
+        return False
+    if floor_hit_ok(tx, ty, float(z_hit)) is None:
+        return False
+    if not clearance_ok(tx, ty, float(z_hit), radius=radius):
+        return False
+    if not segment_clear(sx, sy, tx, ty, float(z_hit), margin=0.22, height=0.9):
+        return False
+    steps = max(6, int(dist / 0.22))
+    support_r = min(0.42, max(0.20, float(radius) * 0.35))
+    for k in range(1, steps + 1):
+        u = k / steps
+        ix = sx + (tx - sx) * u
+        iy = sy + (ty - sy) * u
+        if floor_hit_ok(ix, iy, float(z_hit)) is None:
+            return False
+        for ox, oy in (
+            (support_r, 0.0),
+            (-support_r, 0.0),
+            (0.0, support_r),
+            (0.0, -support_r),
+        ):
+            if floor_hit_ok(ix + ox, iy + oy, float(z_hit)) is None:
+                return False
+        if not clearance_ok(ix, iy, float(z_hit), radius=radius):
+            return False
+        if k > 1:
+            px = sx + (tx - sx) * ((k - 1) / steps)
+            py = sy + (ty - sy) * ((k - 1) / steps)
+            if not segment_clear(px, py, ix, iy, float(z_hit), margin=0.18, height=0.9):
+                return False
+    return True
+
+
+def _find_safe_chord(
+    sx: float,
+    sy: float,
+    z_hit: float,
+    *,
+    traj,
+    min_d: float,
+    max_d: float,
+    used_xy,
+    rng: random.Random,
+    clearance_ok,
+    segment_clear,
+    floor_hit_ok,
+    radius: float = 0.78,
+    tries: int = 40,
+):
+    """Return (tx, ty, walk_m) for a long open-space one-way chord, or None."""
+    cands = []
+    for _ in range(max(24, int(tries))):
+        ang = rng.uniform(0.0, math.tau)
+        walk_m = rng.uniform(2.0, 7.5)
+        tx = sx + math.cos(ang) * walk_m
+        ty = sy + math.sin(ang) * walk_m
+        if _chord_clear(
+            sx,
+            sy,
+            tx,
+            ty,
+            z_hit,
+            traj=traj,
+            min_d=min_d,
+            max_d=max_d,
+            used_xy=used_xy,
+            clearance_ok=clearance_ok,
+            segment_clear=segment_clear,
+            floor_hit_ok=floor_hit_ok,
+            radius=radius,
+        ):
+            cands.append((tx, ty, walk_m))
+    if not cands:
+        # Shorter fallback so we still get some permanent travel.
+        for _ in range(20):
+            ang = rng.uniform(0.0, math.tau)
+            walk_m = rng.uniform(0.7, 2.4)
+            tx = sx + math.cos(ang) * walk_m
+            ty = sy + math.sin(ang) * walk_m
+            if _chord_clear(
+                sx,
+                sy,
+                tx,
+                ty,
+                z_hit,
+                traj=traj,
+                min_d=min_d,
+                max_d=max_d,
+                used_xy=used_xy,
+                clearance_ok=clearance_ok,
+                segment_clear=segment_clear,
+                floor_hit_ok=floor_hit_ok,
+                radius=radius,
+            ):
+                cands.append((tx, ty, walk_m))
+    if not cands:
+        return None
+    # Prefer longer clear chords for lasting one-way travel.
+    cands.sort(key=lambda c: c[2], reverse=True)
+    return cands[0]
+
+
+def _find_wander_path(
+    sx: float,
+    sy: float,
+    z_hit: float,
+    *,
+    traj,
+    min_d: float,
+    max_d: float,
+    used_xy,
+    rng: random.Random,
+    clearance_ok,
+    segment_clear,
+    floor_hit_ok,
+    radius: float,
+    walk_speed: float,
+    n_out: int,
+    fps: float,
+    max_legs: int = 36,
+):
+    """Chain clearance chords into a multi-leg wander. Return (legs, total_m) or None.
+
+    Each leg is ``(ax, ay, bx, by, walk_m)``. Rejects paths that are too short
+    to cover a meaningful fraction of the tour.
+    """
+    # Cover the full output clock. Revisit safe corridors when necessary, but
+    # never accept a short route that leaves a walk cycle playing at a wall.
+    target_m = max(8.0, 1.05 * float(walk_speed) * (float(n_out) / max(fps, 1e-3)))
+    legs: list[tuple[float, float, float, float, float]] = []
+    cx, cy = float(sx), float(sy)
+    total = 0.0
+    prev_dir = None
+    # Other actor starts remain blocked; this actor may revisit its own safe route.
+    block_xy = list(used_xy)
+    for _ in range(max(4, int(max_legs))):
+        chord = None
+        # Avoid immediate reversals; a readable route keeps its general heading.
+        for _attempt in range(8):
+            cand = _find_safe_chord(
+                cx,
+                cy,
+                float(z_hit),
+                traj=traj,
+                min_d=min_d,
+                max_d=max_d,
+                used_xy=block_xy,
+                rng=rng,
+                clearance_ok=clearance_ok,
+                segment_clear=segment_clear,
+                floor_hit_ok=floor_hit_ok,
+                radius=radius,
+                tries=30,
+            )
+            if cand is None:
+                continue
+            tx, ty, wm = cand
+            dx, dy = tx - cx, ty - cy
+            dn = max(math.hypot(dx, dy), 1e-6)
+            direction = (dx / dn, dy / dn)
+            if prev_dir is not None:
+                dot = prev_dir[0] * direction[0] + prev_dir[1] * direction[1]
+                if dot < -0.75:
+                    continue
+            chord = cand
+            prev_dir = direction
+            break
+        if chord is None:
+            break
+        tx, ty, wm = chord
+        legs.append((cx, cy, float(tx), float(ty), float(wm)))
+        total += float(wm)
+        cx, cy = float(tx), float(ty)
+        if total >= target_m:
+            break
+    if not legs or total < target_m:
+        return None
+    return legs, total
+
+
+def _bake_wander_track(
+    legs: list[tuple[float, float, float, float, float]],
+    *,
+    n_out: int,
+    walk_speed: float,
+    fps: float,
+):
+    """Keyframe XY/yaw along wander legs. Returns (xs, ys, yaws, n_move).
+
+    Moving frames use the walk cycle; leftover frames hold final XY (frozen
+    pose — never loop a walk cycle in place).
+    """
+    from lbmca.synth.mixamo_actor import face_yaw_from_tangent
+
+    xs: list[float] = []
+    ys: list[float] = []
+    raw_yaws: list[float] = []
+    for ax, ay, bx, by, wm in legs:
+        n_leg = max(8, int(float(wm) / max(float(walk_speed), 1e-3) * float(fps)))
+        face = face_yaw_from_tangent((bx - ax, by - ay))
+        for k in range(1, n_leg + 1):
+            if len(xs) >= n_out:
+                break
+            u = k / n_leg
+            xs.append(ax + (bx - ax) * u)
+            ys.append(ay + (by - ay) * u)
+            raw_yaws.append(float(face))
+        if len(xs) >= n_out:
+            break
+    n_move = len(xs)
+    if n_move == 0:
+        # Should not happen if legs validated; pad stationary.
+        ax, ay, bx, by, _wm = legs[0]
+        face = face_yaw_from_tangent((bx - ax, by - ay))
+        while len(xs) < n_out:
+            xs.append(ax)
+            ys.append(ay)
+            raw_yaws.append(float(face))
+        return xs, ys, raw_yaws, 0
+    # Unwrap and rate-limit turns so corners are gradual and predictable.
+    yaws: list[float] = [raw_yaws[0]]
+    max_step = math.radians(4.0)
+    for target in raw_yaws[1:]:
+        prev = yaws[-1]
+        delta = (float(target) - prev + math.pi) % (2.0 * math.pi) - math.pi
+        delta = max(-max_step, min(max_step, delta))
+        yaws.append(prev + delta)
+    hx, hy, hyaw = xs[-1], ys[-1], yaws[-1]
+    while len(xs) < n_out:
+        xs.append(hx)
+        ys.append(hy)
+        yaws.append(hyaw)
+    return xs, ys, yaws, n_move
+
+
+def _build_static_obstacle_bvh(floor_z: float):
+    """Build one evaluated static-scene BVH (before Mixamo imports)."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+
+    from lbmca.synth.trajectory.scene_geometry import extract_evaluated_meshes
+
+    layers = extract_evaluated_meshes(
+        floor_z_hint=float(floor_z),
+        include_layers=("obstacle", "ceiling"),
+    )
+    verts = []
+    faces = []
+    offset = 0
+    for layer in layers:
+        lv = layer.vertices.tolist()
+        lf = layer.faces.tolist()
+        verts.extend(Vector(tuple(float(v) for v in p)) for p in lv)
+        faces.extend(tuple(int(i) + offset for i in tri) for tri in lf)
+        offset += len(lv)
+    if not verts or not faces:
+        return None
+    bvh = BVHTree.FromPolygons(verts, faces, all_triangles=True, epsilon=0.005)
+    print(
+        f"[inject] static obstacle BVH layers={len(layers)} "
+        f"verts={len(verts)} tris={len(faces)}",
+        flush=True,
+    )
+    return bvh
+
+
+def _bvh_distance(bvh, xyz) -> float:
+    from mathutils import Vector
+
+    if bvh is None:
+        return float("inf")
+    hit = bvh.find_nearest(Vector(tuple(float(v) for v in xyz)))
+    if hit is None or hit[0] is None:
+        return float("inf")
+    return float(hit[3])
+
+
+def _validate_final_actor(
+    *,
+    root,
+    arm,
+    meshes,
+    floor_z: float,
+    radius: float,
+    role: str,
+    n_frames: int,
+    prior_actors,
+    clearance_ok,
+    floor_hit_ok,
+    min_wall_clearance_fn,
+    obstacle_bvh,
+):
+    """Authoritative validation of final NLA + root motion on every output frame."""
+    import bpy
+
+    from lbmca.synth.mixamo_actor import find_hips, mesh_world_pts
+
+    scene = bpy.context.scene
+    prev_frame = int(scene.frame_current)
+    min_mesh_z = float("inf")
+    min_hips_z = float("inf")
+    min_clearance = float("inf")
+    move_frames = 0
+    max_turn = 0.0
+    prev_xy = None
+    prev_yaw = None
+    error = None
+    error_frame = None
+    root_xy = []
+    try:
+        for frame in range(int(n_frames)):
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            x = float(root.matrix_world.translation.x)
+            y = float(root.matrix_world.translation.y)
+            yaw = float(root.rotation_euler.z)
+            root_xy.append((x, y))
+            if prev_xy is not None and math.hypot(x - prev_xy[0], y - prev_xy[1]) > 0.004:
+                move_frames += 1
+            if prev_yaw is not None:
+                dyaw = abs((yaw - prev_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+                max_turn = max(max_turn, dyaw)
+            prev_xy, prev_yaw = (x, y), yaw
+
+            if frame % 12 == 0:
+                min_clearance = min(
+                    min_clearance,
+                    float(min_wall_clearance_fn(x, y, float(floor_z))),
+                )
+
+            # Floor support at center and four footprint points.
+            support_r = min(0.42, max(0.18, float(radius) * 0.35))
+            for dx, dy in (
+                (0.0, 0.0),
+                (support_r, 0.0),
+                (-support_r, 0.0),
+                (0.0, support_r),
+                (0.0, -support_r),
+            ):
+                if floor_hit_ok(x + dx, y + dy, float(floor_z)) is None:
+                    error, error_frame = "missing_floor_support", frame
+                    break
+            if error is not None:
+                break
+
+            arr = mesh_world_pts(meshes)
+            if arr is None:
+                error, error_frame = "missing_evaluated_mesh", frame
+                break
+            zmin = float(arr[:, 2].min())
+            min_mesh_z = min(min_mesh_z, zmin)
+            if zmin < float(floor_z) - 0.02:
+                error, error_frame = "floor_penetration", frame
+                break
+            hips = find_hips(arm)
+            if hips is not None:
+                hz = float((arm.matrix_world @ hips.head).z)
+                min_hips_z = min(min_hips_z, hz)
+                if hz < float(floor_z) + 0.62:
+                    error, error_frame = "hips_below_standing_height", frame
+                    break
+
+            # Evaluated-pose collision proxy against the static obstacle BVH:
+            # padded torso core plus actual horizontal bounds.
+            lo = arr.min(axis=0)
+            hi = arr.max(axis=0)
+            cx = 0.5 * float(lo[0] + hi[0])
+            cy = 0.5 * float(lo[1] + hi[1])
+            for h in (0.32, 0.75, 1.15, 1.50):
+                if _bvh_distance(obstacle_bvh, (cx, cy, float(floor_z) + h)) < 0.22:
+                    error, error_frame = "body_core_obstacle_overlap", frame
+                    break
+            if error is not None:
+                break
+            # AABB corners are usually empty; query a deterministic sample of
+            # actual evaluated skin vertices instead.
+            stride = max(1, len(arr) // 320)
+            for vertex in arr[::stride]:
+                if (
+                    float(vertex[2]) > float(floor_z) + 0.06
+                    and _bvh_distance(obstacle_bvh, vertex) < 0.035
+                ):
+                    error, error_frame = "animated_bounds_obstacle_overlap", frame
+                    break
+            if error is not None:
+                break
+
+            # Time-aligned separation from already accepted actors.
+            for other in prior_actors:
+                oxy = other["xy"][min(frame, len(other["xy"]) - 1)]
+                need = (
+                    min(0.85, float(radius) * 0.68)
+                    + min(0.85, float(other["radius"]) * 0.68)
+                    + 0.12
+                )
+                if math.hypot(x - oxy[0], y - oxy[1]) < need:
+                    error, error_frame = "actor_overlap", frame
+                    break
+            if error is not None:
+                break
+
+        moving_ratio = move_frames / max(1, int(n_frames) - 1)
+        if error is None and role == "walker" and moving_ratio < 0.90:
+            error, error_frame = "detached_or_short_root_motion", 0
+        if error is None and max_turn > math.radians(5.0):
+            error, error_frame = "excessive_turn_rate", 0
+        return {
+            "ok": error is None,
+            "error": error,
+            "error_frame": error_frame,
+            "min_mesh_z": min_mesh_z if min_mesh_z != float("inf") else None,
+            "min_hips_z": min_hips_z if min_hips_z != float("inf") else None,
+            "min_obstacle_clearance_m": (
+                min_clearance if min_clearance != float("inf") else None
+            ),
+            "moving_frame_ratio": moving_ratio,
+            "max_turn_deg_per_frame": math.degrees(max_turn),
+            "root_distance_m": sum(
+                math.hypot(b[0] - a[0], b[1] - a[1])
+                for a, b in zip(root_xy, root_xy[1:])
+            ),
+            "root_xy": root_xy,
+        }
+    finally:
+        scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+
+
+def main():
+    import bpy
+
+    args = _parse()
+    blend = Path(args.blend)
+    out_blend = Path(args.out_blend)
+    mixamo_dir = Path(args.mixamo_dir)
+    if not blend.is_file():
+        raise SystemExit(f"missing blend: {blend}")
+    if not mixamo_dir.is_dir():
+        raise SystemExit(f"missing mixamo dir: {mixamo_dir}")
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    bpy.ops.wm.open_mainfile(filepath=str(blend))
+    frame_start, frame_end = int(args.frames[0]), int(args.frames[1])
+    bpy.context.scene.frame_start = frame_start
+    bpy.context.scene.frame_end = frame_end
+
+    step = max(1, (frame_end - frame_start) // 240)
+    traj = _camera_trajectory(frame_start, frame_end, step=step, thin_m=0.35)
+    print(
+        f"[inject] camera traj samples={len(traj)} frames={frame_start}-{frame_end}",
+        flush=True,
+    )
+    if len(traj) < 2:
+        raise SystemExit("camera trajectory too short / missing")
+
+    from lbmca.synth.place_mixamos import (
+        _clearance_ok,
+        _floor_hit_ok,
+        _floor_ray_z,
+        list_emote_clips,
+        list_loco_clips,
+        min_wall_clearance,
+        segment_clear_xy,
+    )
+    from lbmca.synth.mixamo_actor import (
+        action_envelope_radius,
+        action_footprint_clear,
+        action_loops_cleanly,
+        configure_actor_nla_timing,
+        configure_walker_nla,
+        create_actor_root,
+        final_nla_envelope,
+        ground_final_nla,
+        import_mixamo_actor,
+        load_mixamo_action,
+        set_actor_on_path,
+    )
+
+    rng = random.Random(int(args.seed))
+    min_d = float(args.min_cam_dist)
+    max_d = float(args.max_cam_dist)
+    actor_radius = 0.68
+    walk_radius = 0.58
+    spots = _candidate_spots(traj, min_d, max_d, stride=max(1, len(traj) // 36))
+    # Room floor once: prefer median of down-ray hits along the camera path.
+    # Eye-height proxy is only a seed / fallback — never legitimizes seat tops.
+    eye_proxy = sorted(float(p[2]) - 1.45 for p in traj)
+    mid = len(eye_proxy) // 2
+    if not eye_proxy:
+        floor_proxy = float(traj[0][2]) - 1.45
+    elif len(eye_proxy) % 2:
+        floor_proxy = eye_proxy[mid]
+    else:
+        floor_proxy = 0.5 * (eye_proxy[mid - 1] + eye_proxy[mid])
+    # Cast from eye-proxy height (not camera_z+2.4) so we don't hit upper slabs.
+    raw_hits: list[float] = []
+    for p in traj[:: max(1, len(traj) // 48)]:
+        zh = _floor_ray_z(float(p[0]), float(p[1]), float(floor_proxy))
+        if zh is None:
+            continue
+        # Keep only ground-level hits near the eye proxy (reject ceilings/lofts).
+        if abs(float(zh) - float(floor_proxy)) <= 0.55:
+            raw_hits.append(float(zh))
+    floor_hits = list(raw_hits)
+    if floor_hits:
+        floor_hits.sort()
+        # Prefer the low cluster (true floor), drop residual furniture tops.
+        q1 = floor_hits[max(0, len(floor_hits) // 4)]
+        low = [z for z in floor_hits if abs(z - q1) <= 0.15]
+        if len(low) >= max(3, len(floor_hits) // 5):
+            floor_hits = low
+        hm = len(floor_hits) // 2
+        floor_est = (
+            floor_hits[hm]
+            if len(floor_hits) % 2
+            else 0.5 * (floor_hits[hm - 1] + floor_hits[hm])
+        )
+    else:
+        floor_est = float(floor_proxy)
+    print(
+        f"[inject] floor_est={floor_est:.4f} "
+        f"(ray_hits={len(floor_hits)} eye_proxy={floor_proxy:.4f})",
+        flush=True,
+    )
+    static_obstacle_bvh = _build_static_obstacle_bvh(float(floor_est))
+    # Prefer open spots (farther from walls); keep a large candidate pool.
+    scored = []
+    for spot in spots:
+        sx, sy = spot[0], spot[1]
+        d_path = _dist_to_polyline(sx, sy, traj)
+        if d_path < min_d * 0.9 or d_path > max_d + 0.55:
+            continue
+        # Strict: only accept hits within ±0.12 of room floor (no chair retries).
+        z_hit = _floor_hit_ok(sx, sy, floor_est)
+        if z_hit is None:
+            continue
+        if abs(float(z_hit) - floor_est) > 0.12:
+            continue
+        if not _clearance_ok(sx, sy, float(z_hit), radius=max(0.55, actor_radius * 0.85)):
+            continue
+        open_m = min_wall_clearance(sx, sy, float(z_hit))
+        if open_m < 0.42:
+            continue
+        scored.append((open_m, spot, float(z_hit), d_path))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    # Keep top open half, shuffle for variety, then append the rest.
+    cut = max(8, len(scored) // 2)
+    head, tail = scored[:cut], scored[cut:]
+    rng.shuffle(head)
+    scored = head + tail
+
+    roster_paths = []
+    for name in ("Remy", "Michelle", "Aj", "James", "YBot_Walking"):
+        p = mixamo_dir / f"{name}.fbx"
+        if p.is_file():
+            roster_paths.append(p)
+    chars_dir = mixamo_dir / "chars"
+    if chars_dir.is_dir():
+        roster_paths.extend(sorted(chars_dir.glob("*.fbx")))
+    if not roster_paths:
+        raise SystemExit(f"No Mixamo character FBX in {mixamo_dir}")
+    emotes_all = list_emote_clips(mixamo_dir)
+    emotes = [p for p in emotes_all if _is_standing_emote_clip(p)]
+    if not emotes:
+        # Last resort: standing filter emptied the pool — keep non-loco names only.
+        emotes = [
+            p
+            for p in emotes_all
+            if not _is_cyclic_walk_clip(p)
+            and "walk" not in p.stem.lower()
+            and "run" not in p.stem.lower()
+        ] or list(emotes_all)
+    loco_all = list_loco_clips(mixamo_dir)
+    loco_pool = [p for p in loco_all if _is_cyclic_walk_clip(p)]
+    if not loco_pool:
+        loco_pool = [
+            p
+            for p in loco_all
+            if p.stem.lower() in {"walking", "ybot_walking", "ybot walking"}
+        ]
+    print(
+        f"[inject] pool emotes={len(emotes)}/{len(emotes_all)} "
+        f"loco={len(loco_pool)}/{len(loco_all)} "
+        f"skins={len(roster_paths)} open_spots={len(scored)}",
+        flush=True,
+    )
+
+    placed = []
+    actor_trajectories = []
+    used_xy = []
+    rejects = {"clip": 0, "yaw": 0, "chord": 0, "import": 0}
+    max_actors = max(1, int(args.max_actors))
+    n_out = int(frame_end) + 1
+    fps = float(getattr(bpy.context.scene.render, "fps", 24) or 24)
+    resample_tries = max(8, int(args.resample_tries))
+
+    for open_m, spot, z_hit, d_path in scored:
+        if len(placed) >= max_actors:
+            break
+        sx, sy, _sz, face_yaw, *_rest = spot
+        if any(math.hypot(sx - px, sy - py) < 1.15 for px, py in used_xy):
+            continue
+
+        fbx = rng.choice(roster_paths)
+        # Bootstrap import with a random emote (or skin).
+        bootstrap = rng.choice(emotes) if emotes else fbx
+        try:
+            arm, meshes, scale, bootstrap_action = import_mixamo_actor(
+                fbx, bootstrap, 1.72, place_xy=(sx, sy), floor_z=float(z_hit)
+            )
+        except Exception as e:
+            rejects["import"] += 1
+            print(f"[inject] import fail {fbx.stem}: {e}", flush=True)
+            continue
+        arm.name = f"mixamo_actor_path_{len(placed)}"
+        for mi, m in enumerate(meshes):
+            m.name = f"mixamo_skin_path_{len(placed)}_{mi}"
+
+        # Role split: walker (one loco + wander path) OR emoter (one looping emote).
+        # Never hybrid emote↔walk NLA on the same actor.
+        yaw_cands = [face_yaw + k * (math.pi / 4.0) for k in range(8)]
+        rng.shuffle(yaw_cands)
+        yaw_cands = [face_yaw] + yaw_cands
+        walk_prefs = sorted(
+            loco_pool,
+            key=lambda p: (
+                0 if p.stem.lower() in {"walking", "ybot_walking"} else 1
+            ),
+        )
+        walk_speed = max(0.35, float(args.walk_speed_mps))
+        want_walker = (
+            bool(args.enable_walks)
+            and bool(walk_prefs)
+            and float(open_m) >= 0.50
+            and (len(placed) == 0 or rng.random() < 0.45)
+        )
+
+        role = None  # "walker" | "emoter"
+        yaw = float(face_yaw)
+        walk_action = None
+        loco_path = None
+        wander = None
+        walk_envelope_radius = None
+        emote_path = Path(bootstrap)
+        emote_action = bootstrap_action
+        emote_loops = False
+
+        if want_walker:
+            for _try in range(resample_tries):
+                cand_loco = rng.choice(walk_prefs)
+                try:
+                    wa = load_mixamo_action(cand_loco, global_scale=float(scale))
+                except Exception:
+                    rejects["clip"] += 1
+                    continue
+                if not action_loops_cleanly(arm, wa, max_action_span=120):
+                    rejects["clip"] += 1
+                    continue
+                envelope_radius = action_envelope_radius(
+                    arm,
+                    meshes,
+                    wa,
+                    (sx, sy),
+                    max_action_span=180,
+                    sample_count=20,
+                    padding=0.14,
+                )
+                if envelope_radius > 1.35:
+                    rejects["clip"] += 1
+                    continue
+                planning_radius = min(
+                    1.0, max(0.78, float(envelope_radius) * 0.82)
+                )
+                path = _find_wander_path(
+                    sx,
+                    sy,
+                    float(z_hit),
+                    traj=traj,
+                    min_d=min_d,
+                    max_d=max_d,
+                    used_xy=used_xy,
+                    rng=rng,
+                    clearance_ok=_clearance_ok,
+                    segment_clear=segment_clear_xy,
+                    floor_hit_ok=_floor_hit_ok,
+                    radius=max(walk_radius, planning_radius),
+                    walk_speed=walk_speed,
+                    n_out=n_out,
+                    fps=fps,
+                )
+                if path is None:
+                    rejects["chord"] += 1
+                    continue
+                legs, total_m = path
+                # Yaw from first leg direction + footprint of walk clip.
+                ax0, ay0, bx0, by0, _ = legs[0]
+                from lbmca.synth.mixamo_actor import face_yaw_from_tangent
+
+                face0 = face_yaw_from_tangent((bx0 - ax0, by0 - ay0))
+                yaw_ok = None
+                for y in [face0] + yaw_cands:
+                    if action_footprint_clear(
+                        arm,
+                        meshes,
+                        wa,
+                        (sx, sy),
+                        float(z_hit),
+                        float(y),
+                        clearance_fn=_clearance_ok,
+                        n_samples=4,
+                        max_action_span=48,
+                        radius_scale=0.48,
+                        min_radius=0.48,
+                    ):
+                        yaw_ok = float(y)
+                        break
+                    rejects["yaw"] += 1
+                if yaw_ok is None:
+                    set_actor_on_path(arm, meshes, (sx, sy), float(z_hit), yaw=float(face0))
+                    if _clearance_ok(sx, sy, float(z_hit), radius=0.55):
+                        yaw_ok = float(face0)
+                if yaw_ok is None:
+                    continue
+                role = "walker"
+                yaw = float(yaw_ok)
+                walk_action = wa
+                loco_path = Path(cand_loco)
+                wander = (legs, total_m)
+                walk_envelope_radius = float(envelope_radius)
+                break
+            if role is None:
+                # Fall through to emoter.
+                pass
+
+        if role is None:
+            best = None
+            for _try in range(resample_tries):
+                ep = rng.choice(emotes) if emotes else Path(bootstrap)
+                try:
+                    ea = (
+                        bootstrap_action
+                        if Path(ep).resolve() == Path(bootstrap).resolve()
+                        else load_mixamo_action(ep, global_scale=float(scale))
+                    )
+                except Exception:
+                    rejects["clip"] += 1
+                    continue
+                loop_ok = action_loops_cleanly(arm, ea, max_action_span=90)
+                if not loop_ok:
+                    rejects["clip"] += 1
+                    # Prefer looping; keep as weak fallback only.
+                yaw_ok = None
+                for y in yaw_cands:
+                    if action_footprint_clear(
+                        arm,
+                        meshes,
+                        ea,
+                        (sx, sy),
+                        float(z_hit),
+                        float(y),
+                        clearance_fn=_clearance_ok,
+                        n_samples=4,
+                        max_action_span=48,
+                        radius_scale=0.48,
+                        min_radius=0.48,
+                    ):
+                        yaw_ok = float(y)
+                        break
+                    rejects["yaw"] += 1
+                if yaw_ok is None:
+                    for y in yaw_cands[:4]:
+                        set_actor_on_path(
+                            arm, meshes, (sx, sy), float(z_hit), yaw=float(y)
+                        )
+                        if _clearance_ok(sx, sy, float(z_hit), radius=0.55):
+                            yaw_ok = float(y)
+                            break
+                        rejects["yaw"] += 1
+                if yaw_ok is None:
+                    continue
+                cand = {
+                    "emote_path": Path(ep),
+                    "emote_action": ea,
+                    "yaw": yaw_ok,
+                    "emote_loops": bool(loop_ok),
+                }
+                if loop_ok:
+                    best = cand
+                    break
+                if best is None:
+                    best = cand
+            if best is None:
+                print(
+                    f"[inject] skip {fbx.stem} at ({sx:.2f},{sy:.2f}): "
+                    f"no collision-free clip/yaw after {resample_tries} tries "
+                    f"(open={open_m:.2f}m)",
+                    flush=True,
+                )
+                _delete_actor(arm, meshes)
+                continue
+            role = "emoter"
+            yaw = float(best["yaw"])
+            emote_path = best["emote_path"]
+            emote_action = best["emote_action"]
+            emote_loops = bool(best["emote_loops"])
+
+        floor_z = float(z_hit)
+        walk_meta = {"enabled": False}
+        nla_meta = None
+        did_walk = False
+        anim_name = emote_path.stem
+        root_obj = None
+        ground_meta = None
+        envelope_radius = None
+        actor_root_xy = []
+
+        if role == "walker" and walk_action is not None and wander is not None:
+            legs, total_m = wander
+            xs, ys, yaws, n_move = _bake_wander_track(
+                legs,
+                n_out=n_out,
+                walk_speed=walk_speed,
+                fps=fps,
+            )
+            # Configure skeletal NLA first; root motion lives on a separate Empty.
+            set_actor_on_path(arm, meshes, (xs[0], ys[0]), floor_z, yaw=float(yaws[0]))
+            nla_meta = configure_walker_nla(
+                arm,
+                walk_action,
+                n_frames=n_out,
+                n_move_frames=int(n_move),
+                max_action_span=180,
+            )
+            root_obj = create_actor_root(
+                arm,
+                f"mixamo_root_{len(placed)}",
+                (xs[0], ys[0]),
+                float(yaws[0]),
+            )
+            ground_meta = ground_final_nla(
+                arm,
+                meshes,
+                floor_z,
+                n_frames=n_out,
+                sample_count=24,
+            )
+            if not ground_meta.get("ok"):
+                rejects["ground"] = rejects.get("ground", 0) + 1
+                print(
+                    f"[inject] reject walker {fbx.stem}: grounding={ground_meta}",
+                    flush=True,
+                )
+                _delete_actor(arm, meshes, root_obj)
+                continue
+            envelope_radius = final_nla_envelope(
+                arm,
+                meshes,
+                root_obj,
+                n_frames=min(n_out, 180),
+                sample_count=24,
+                padding=0.14,
+            )
+            if envelope_radius > 1.40:
+                rejects["envelope"] = rejects.get("envelope", 0) + 1
+                _delete_actor(arm, meshes, root_obj)
+                continue
+            for fi in range(n_out):
+                root_obj.location.x = float(xs[fi])
+                root_obj.location.y = float(ys[fi])
+                root_obj.location.z = 0.0
+                root_obj.rotation_euler[2] = float(yaws[fi])
+                root_obj.keyframe_insert(data_path="location", frame=fi)
+                root_obj.keyframe_insert(data_path="rotation_euler", frame=fi)
+                actor_root_xy.append((float(xs[fi]), float(ys[fi])))
+            if root_obj.animation_data and root_obj.animation_data.action:
+                for fc in root_obj.animation_data.action.fcurves:
+                    if fc.data_path in ("location", "rotation_euler"):
+                        for kp in fc.keyframe_points:
+                            kp.interpolation = "LINEAR"
+            ex, ey = xs[min(n_move - 1, len(xs) - 1)], ys[min(n_move - 1, len(ys) - 1)]
+            walk_meta = {
+                "enabled": True,
+                "mode": "validated_wander",
+                "moved_m": round(float(total_m), 3),
+                "n_legs": len(legs),
+                "endpoint": [float(ex), float(ey)],
+                "n_move_frames": int(n_move),
+                "walk_speed_mps": walk_speed,
+                "floor_pin_z": round(floor_z, 4),
+                "envelope_radius_m": round(float(envelope_radius), 4),
+                "loco": loco_path.stem if loco_path else None,
+            }
+            did_walk = True
+            anim_name = loco_path.stem if loco_path else "Walking"
+        else:
+            set_actor_on_path(arm, meshes, (sx, sy), floor_z, yaw=yaw)
+            nla_meta = configure_actor_nla_timing(
+                arm,
+                emote_action,
+                n_frames=n_out,
+                max_action_span=180,
+                loop=True,
+                allow_repeat=bool(emote_loops),
+            )
+            root_obj = create_actor_root(
+                arm,
+                f"mixamo_root_{len(placed)}",
+                (sx, sy),
+                yaw,
+            )
+            ground_meta = ground_final_nla(
+                arm,
+                meshes,
+                floor_z,
+                n_frames=n_out,
+                sample_count=24,
+            )
+            if not ground_meta.get("ok"):
+                rejects["ground"] = rejects.get("ground", 0) + 1
+                print(
+                    f"[inject] reject emoter {fbx.stem}/{emote_path.stem}: "
+                    f"grounding={ground_meta}",
+                    flush=True,
+                )
+                _delete_actor(arm, meshes, root_obj)
+                continue
+            envelope_radius = final_nla_envelope(
+                arm,
+                meshes,
+                root_obj,
+                n_frames=min(n_out, 180),
+                sample_count=24,
+                padding=0.12,
+            )
+            actor_root_xy = [(float(sx), float(sy))] * n_out
+
+        validation = _validate_final_actor(
+            root=root_obj,
+            arm=arm,
+            meshes=meshes,
+            floor_z=floor_z,
+            radius=float(envelope_radius),
+            role=role,
+            n_frames=n_out,
+            prior_actors=actor_trajectories,
+            clearance_ok=_clearance_ok,
+            floor_hit_ok=_floor_hit_ok,
+            min_wall_clearance_fn=min_wall_clearance,
+            obstacle_bvh=static_obstacle_bvh,
+        )
+        if not validation.get("ok"):
+            validation.pop("root_xy", None)
+            rejects["post_validate"] = rejects.get("post_validate", 0) + 1
+            print(
+                f"[inject] reject {role} {fbx.stem}: validation={validation}",
+                flush=True,
+            )
+            _delete_actor(arm, meshes, root_obj)
+            continue
+        # Keep the large trajectory out of persisted actor metadata.
+        actor_root_xy = validation.pop("root_xy")
+
+        used_xy.append((sx, sy))
+        placed.append(
+            {
+                "character": fbx.stem,
+                "role": role,
+                "x": sx,
+                "y": sy,
+                "z": round(floor_z, 4),
+                "floor_est": round(float(floor_est), 4),
+                "root_object": root_obj.name if root_obj is not None else None,
+                "armature_local_z": round(float(arm.location.z), 4),
+                "grounding": ground_meta,
+                "validation": validation,
+                "envelope_radius_m": round(float(envelope_radius), 4),
+                "cam_dist": d_path,
+                "open_m": round(float(open_m), 3),
+                "anim": anim_name,
+                "loco": loco_path.stem if (did_walk and loco_path) else None,
+                "yaw": yaw,
+                "emote_loops": bool(emote_loops) if role == "emoter" else None,
+                "nla": nla_meta,
+                "walk": walk_meta,
+            }
+        )
+        actor_trajectories.append(
+            {
+                "root": root_obj,
+                "arm": arm,
+                "meshes": meshes,
+                "xy": actor_root_xy,
+                "radius": float(envelope_radius),
+                "floor_z": floor_z,
+                "role": role,
+            }
+        )
+        print(
+            f"[inject] {fbx.stem} role={role} at ({sx:.2f},{sy:.2f}) "
+            f"cam_dist={d_path:.2f}m open={open_m:.2f}m anim={anim_name} "
+            f"walk={did_walk} moved={walk_meta.get('moved_m')} "
+            f"legs={walk_meta.get('n_legs')}",
+            flush=True,
+        )
+
+    n_mat = _sanitize_mixamo_materials()
+    print(
+        f"[inject] sanitized_mixamo_materials={n_mat} placed={len(placed)} "
+        f"rejects={rejects}",
+        flush=True,
+    )
+    if not placed:
+        raise SystemExit("failed to place any Mixamos beside the camera path")
+
+    cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
+    keep = next((c for c in cams if c.name == "Camera"), cams[0] if cams else None)
+    removed_cams = 0
+    for c in cams:
+        if keep is not None and c != keep:
+            bpy.data.objects.remove(c, do_unlink=True)
+            removed_cams += 1
+    if keep is not None:
+        keep.name = "Camera"
+        bpy.context.scene.camera = keep
+    print(f"[inject] cameras kept=1 removed={removed_cams}", flush=True)
+
+    out_blend.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=str(out_blend))
+    meta = {
+        "ok": True,
+        "pipeline_version": "validated-v2-no-tpose",
+        "blend_in": str(blend),
+        "blend_out": str(out_blend),
+        "n_placed": len(placed),
+        "min_cam_dist": min_d,
+        "max_cam_dist": max_d,
+        "traj_samples": len(traj),
+        "rejects": rejects,
+        "actors": placed,
+    }
+    if args.meta_out:
+        Path(args.meta_out).write_text(json.dumps(meta, indent=2))
+    print(json.dumps(meta, indent=2), flush=True)
+    print(f"[done] inject → {out_blend}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

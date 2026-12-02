@@ -33,27 +33,63 @@ modal run modal/modal_synth_inf1_house.py \
   --no-with-terrain --gen-only
 ```
 
-## Mixamo root motion (actors)
+## Mixamo library (actors)
 
-For 10k-scale variety we use **all locomotion clips** with displacement:
+Batch-download (Bearer token — not Adobe password) via vendored [mixamo-downloader](third_party/mixamo-downloader):
 
-1. Download from [Mixamo](https://www.mixamo.com): **FBX Binary**, **Without Skin**, **30 fps**, **In Place unchecked** (root motion on).
-2. Drop into `models/mixamo/realistic/` as `Walking.fbx`, `Jogging.fbx`, `Running.fbx`, plus `emotes/*.fbx`.
-3. Catalog: [`configs/mixamo_catalog.json`](configs/mixamo_catalog.json) — classifies `locomotion` / `stationary` / `transition`.
-4. Measure hips travel (Blender):
+```bash
+# 1) Log into mixamo.com → DevTools Console → localStorage.access_token
+# 2) character_id from Network …/products/...?character_id=<uuid>
+cp configs/mixamo_auth.local.env.example configs/mixamo_auth.local.env   # gitignored
+# fill MIXAMO_TOKEN + MIXAMO_CHARACTER, then:
+python tools/mixamo_download.py --limit 20          # smoke
+python tools/mixamo_download.py                     # full dual download
+python tools/mixamo_download.py --gui               # Electron login helper
+python tools/mixamo_download.py --rebuild-catalog
+```
+
+Layout under `models/mixamo/realistic/`:
+
+- `loco_root/*.fbx` — locomotion with **root motion** (`inPlace=false`)
+- `emotes/*.fbx` — standing gestures **in place** (`inPlace=true`)
+- character skins `Aj.fbx` / `James.fbx` / …
+
+Catalog: [`configs/mixamo_catalog.json`](configs/mixamo_catalog.json). Measure hips travel:
 
 ```bash
 blender -b -P tools/measure_mixamo_root_motion.py -- \
   --fbx models/mixamo/realistic/Walking.fbx --clip-id walking --write-catalog
 ```
 
-5. Pipeline projects that **measured/prior speed** along **collision-safe** chords (ray + BVH + clearance). Bone location fcurves stay muted (Blender Mixamo axis quirk); armature root steers yaw and seats feet. Walk strips **brake into emote** before obstacles (NLA blend).
+Validated house-tour actors keep one readable role: a smoothly looping standing
+emote, or a full-duration collision-validated walk. Root motion is keyed on a
+separate Empty, final NLA poses are grounded and checked frame-by-frame against
+the evaluated scene BVH, and unsafe walkers fall back to emoters. Frame-zero NLA
+starts at full influence, so actors never fade in from a T-pose.
+
+### Resumable 10k+ house-tour batches
+
+The batch controller processes one scene at a time (maximum **8 A10s**), writes
+one JSONL result per item, and resumes completed indexes after interruption:
+
+```bash
+modal run --detach modal/modal_synth_infinigen_house_tour.py \
+  --batch-count 10000 --batch-start-seed 20261206 \
+  --batch-name validated72_10k \
+  --room-count 6 --frames 720 --samples 72 --fps 24 \
+  --shards 8 --max-actors 6
+```
+
+Re-run the same command after a 24-hour controller timeout; successful items are
+skipped. Manifests live under
+`LBMCA/outputs/infinigen_house_tour/batches/<batch-name>/manifest.jsonl`.
+Sync FBXs into the Modal image once—never download them per scene.
 
 **Speed priors (until measured):**
 
 | Gait | Prior m/s | Source |
 |------|-----------|--------|
-| Walking | 1.8 | [animsmith](https://github.com/mmannerm/animsmith/blob/main/examples/mixamo.animsmith.toml), [nanoMMO](https://nanommo.nenuadrian.com/ep007-characters/) |
+| Walking | 1.15–1.8 | [animsmith](https://github.com/mmannerm/animsmith/blob/main/examples/mixamo.animsmith.toml), [nanoMMO](https://nanommo.nenuadrian.com/ep007-characters/) |
 | Jogging | 2.8 | AssetLoom locomotion pack (reference) |
 | Running | 3.1 | nanoMMO Mixamo hip measure |
 

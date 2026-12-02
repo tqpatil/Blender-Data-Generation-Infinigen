@@ -1,5 +1,5 @@
 {
-  "_readme": "Mixamo clip catalog for Inf1 actors. Locomotion clips should be downloaded with Root Motion (In Place UNCHECKED). Speeds: measured wins; priors from community hip-travel notes (animsmith ~1.8 walk; nanoMMO ~3.1 run; AssetLoom jog ~2.8).",
+  "_readme": "Mixamo clip catalog for Inf1 actors. Locomotion under loco_root/ (root motion). Emotes under emotes/ (in-place). Speeds: measured wins.",
   "speed_sources": {
     "animsmith_mixamo_walking": {
       "url": "https://github.com/mmannerm/animsmith/blob/main/examples/mixamo.animsmith.toml",
@@ -16,14 +16,157 @@
   },
   "clips": [
     {
-      "id": "walking",
-      "fbx": "Walking.fbx",
+      "id": "action_move_running_and_rolling",
+      "fbx": "loco_root/Action Move Running And Rolling.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "change_direction_180_degrees_while_running",
+      "fbx": "loco_root/Change Direction 180 Degrees While Running.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "fast_run_to_180_degree_turn",
+      "fbx": "loco_root/Fast Run To 180 Degree Turn.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "formal_military_salute",
+      "fbx": "loco_root/Formal Military Salute.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "happy_idle_variation_1",
+      "fbx": "loco_root/Happy Idle Variation 1.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "jog_in_a_circle",
+      "fbx": "loco_root/Jog In A Circle.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 2.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "jogging",
+      "fbx": "loco_root/Jogging.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 2.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "left_male_strafe",
+      "fbx": "loco_root/Left Male Strafe.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "male_talking_while_seated",
+      "fbx": "loco_root/Male Talking While Seated.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "male_walking_and_opening_a_door_inwards",
+      "fbx": "loco_root/Male Walking And Opening A Door Inwards.fbx",
       "class": "locomotion",
       "loopable": true,
       "prior_speed_mps": 1.15,
       "measured_speed_mps": null,
-      "inplace_likely": true,
-      "source": "Mixamo Walking — if In Place, ~1.1–1.2 m/s avoids skate; root-motion measure overrides"
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "run_to_stop_against_object",
+      "fbx": "loco_root/Run To Stop Against Object.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "running_forward",
+      "fbx": "loco_root/Running Forward.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "running",
+      "fbx": "loco_root/Running.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "turn_to_silly_run_away",
+      "fbx": "loco_root/Turn To Silly Run Away.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "walking_from_standing",
+      "fbx": "loco_root/Walking From Standing.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.15,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "walking_with_a_swagger",
+      "fbx": "loco_root/Walking With A Swagger.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.15,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
+    },
+    {
+      "id": "walking",
+      "fbx": "loco_root/Walking.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.15,
+      "measured_speed_mps": null,
+      "source": "Mixamo root-motion (dual download)"
     },
     {
       "id": "ybot_walking",
@@ -32,26 +175,133 @@
       "loopable": true,
       "prior_speed_mps": 1.15,
       "measured_speed_mps": null,
-      "inplace_likely": true,
-      "source": "Mixamo Y Bot walking"
+      "source": "legacy / manual Mixamo download"
     },
     {
-      "id": "jogging",
-      "fbx": "Jogging.fbx",
-      "class": "locomotion",
+      "id": "acknowledging",
+      "fbx": "emotes/Acknowledging.fbx",
+      "class": "stationary",
       "loopable": true,
-      "prior_speed_mps": 2.8,
-      "measured_speed_mps": null,
-      "source": "Mixamo Jogging — download with In Place unchecked"
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
     },
     {
-      "id": "running",
-      "fbx": "Running.fbx",
-      "class": "locomotion",
+      "id": "agreeing_2",
+      "fbx": "emotes/Agreeing 2.fbx",
+      "class": "stationary",
       "loopable": true,
-      "prior_speed_mps": 3.1,
-      "measured_speed_mps": null,
-      "source": "Mixamo Running — download with In Place unchecked"
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "agreeing",
+      "fbx": "emotes/Agreeing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "angry_gesture",
+      "fbx": "emotes/Angry Gesture.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "arm_gesture",
+      "fbx": "emotes/Arm Gesture.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "arm_stretching",
+      "fbx": "emotes/Arm Stretching.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "asking_question",
+      "fbx": "emotes/Asking Question.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "bad_shot_reaction_var_3",
+      "fbx": "emotes/Bad Shot Reaction Var 3.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "bashful",
+      "fbx": "emotes/Bashful.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "beckoning",
+      "fbx": "emotes/Beckoning.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "being_cocky",
+      "fbx": "emotes/Being Cocky.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "blocking_with_rifle",
+      "fbx": "emotes/Blocking With Rifle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "blow_a_kiss",
+      "fbx": "emotes/Blow A Kiss.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "bored",
+      "fbx": "emotes/Bored.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
     },
     {
       "id": "breathing_idle",
@@ -60,7 +310,160 @@
       "loopable": true,
       "prior_speed_mps": 0.0,
       "measured_speed_mps": 0.0,
-      "source": "Mixamo emote"
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "cheering",
+      "fbx": "emotes/Cheering.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "clapping_2",
+      "fbx": "emotes/Clapping 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "clapping",
+      "fbx": "emotes/Clapping.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "climbing_up_a_ladder_to_standing",
+      "fbx": "emotes/Climbing Up A Ladder To Standing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "crazy_gesture",
+      "fbx": "emotes/Crazy Gesture.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "crying",
+      "fbx": "emotes/Crying.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "disappointed",
+      "fbx": "emotes/Disappointed.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "dismissing_gesture",
+      "fbx": "emotes/Dismissing Gesture.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "dismissing_with_back_hand",
+      "fbx": "emotes/Dismissing With Back Hand.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "dizzy_idle",
+      "fbx": "emotes/Dizzy Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "dodging_while_holding_rifle",
+      "fbx": "emotes/Dodging While Holding Rifle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "ending_snatch_workout_to_fitness_idle",
+      "fbx": "emotes/Ending Snatch Workout To Fitness Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "female_standing_talking_on_phone",
+      "fbx": "emotes/Female Standing Talking On Phone.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "firing_a_rifle_while_standing",
+      "fbx": "emotes/Firing A Rifle While Standing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "goalkeeper_catching_ball_medium_height",
+      "fbx": "emotes/Goalkeeper Catching Ball Medium Height.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "hand_raising",
+      "fbx": "emotes/Hand Raising.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "happy_idle_2",
+      "fbx": "emotes/Happy Idle 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
     },
     {
       "id": "happy_idle",
@@ -69,16 +472,79 @@
       "loopable": true,
       "prior_speed_mps": 0.0,
       "measured_speed_mps": 0.0,
-      "source": "Mixamo emote"
+      "source": "Mixamo in-place emote"
     },
     {
-      "id": "looking",
-      "fbx": "emotes/Looking.fbx",
+      "id": "high_center_block",
+      "fbx": "emotes/High Center Block.fbx",
       "class": "stationary",
       "loopable": true,
       "prior_speed_mps": 0.0,
       "measured_speed_mps": 0.0,
-      "source": "Mixamo emote"
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "idle",
+      "fbx": "emotes/Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "illegal_elbow_to_the_head",
+      "fbx": "emotes/Illegal Elbow To The Head.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "jumping_in_place",
+      "fbx": "emotes/Jumping In Place.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "jumping_knee_followed_by_a_punch",
+      "fbx": "emotes/Jumping Knee Followed By A Punch.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "laughing",
+      "fbx": "emotes/Laughing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "lengthy_head_nod",
+      "fbx": "emotes/Lengthy Head Nod.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "look_around_2",
+      "fbx": "emotes/Look Around 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
     },
     {
       "id": "look_around",
@@ -87,7 +553,448 @@
       "loopable": true,
       "prior_speed_mps": 0.0,
       "measured_speed_mps": 0.0,
-      "source": "Mixamo emote"
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "looking_2",
+      "fbx": "emotes/Looking 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "looking_over_both_shoulders",
+      "fbx": "emotes/Looking Over Both Shoulders.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "looking",
+      "fbx": "emotes/Looking.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "male_kicking_with_both_legs",
+      "fbx": "emotes/Male Kicking With Both Legs.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "male_right_turn_with_briefcase",
+      "fbx": "emotes/Male Right Turn With Briefcase.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "male_two_arm_swing_onto_platform",
+      "fbx": "emotes/Male Two Arm Swing Onto Platform.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "nervously_look_around",
+      "fbx": "emotes/Nervously Look Around.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "no",
+      "fbx": "emotes/No.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "opening_and_closing_cabinet_door",
+      "fbx": "emotes/Opening And Closing Cabinet Door.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "pilot_flips_high_switches_in_a_helicopter",
+      "fbx": "emotes/Pilot Flips High Switches In A Helicopter.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "pointing_2",
+      "fbx": "emotes/Pointing 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "pointing",
+      "fbx": "emotes/Pointing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "praying",
+      "fbx": "emotes/Praying.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "putt_pre_shot_looking_routine",
+      "fbx": "emotes/Putt Pre-Shot Looking Routine.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "quick_formal_bow",
+      "fbx": "emotes/Quick Formal Bow.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "quick_nervous_look_over_right_shoulder",
+      "fbx": "emotes/Quick Nervous Look Over Right Shoulder.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "reaction",
+      "fbx": "emotes/Reaction.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "receive_an_uppercut_punch_to_the_face",
+      "fbx": "emotes/Receive An Uppercut Punch To The Face.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "rejected",
+      "fbx": "emotes/Rejected.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "rifle_standing_aiming_idle",
+      "fbx": "emotes/Rifle Standing Aiming Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "sad_idle",
+      "fbx": "emotes/Sad Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "salute",
+      "fbx": "emotes/Salute.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "shaking_hands",
+      "fbx": "emotes/Shaking Hands.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "sitting_to_standing",
+      "fbx": "emotes/Sitting To Standing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "situp_transition_to_fitness_idle",
+      "fbx": "emotes/Situp Transition To Fitness Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "standing_arguing",
+      "fbx": "emotes/Standing Arguing.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "standing_clap",
+      "fbx": "emotes/Standing Clap.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "standing_greeting_2",
+      "fbx": "emotes/Standing Greeting 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "standing_greeting",
+      "fbx": "emotes/Standing Greeting.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "standing_ready_to_standing_cover",
+      "fbx": "emotes/Standing Ready To Standing Cover.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "start_plank_from_fitness_idle",
+      "fbx": "emotes/Start Plank From Fitness Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "strong_gesture",
+      "fbx": "emotes/Strong Gesture.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "super_excited",
+      "fbx": "emotes/Super Excited.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "surprised",
+      "fbx": "emotes/Surprised.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "talking_2",
+      "fbx": "emotes/Talking 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "talking_on_phone",
+      "fbx": "emotes/Talking On Phone.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "talking",
+      "fbx": "emotes/Talking.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "texting",
+      "fbx": "emotes/Texting.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "thinking",
+      "fbx": "emotes/Thinking.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "thoughtful_head_shake",
+      "fbx": "emotes/Thoughtful Head Shake.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "victory_idle",
+      "fbx": "emotes/Victory Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "victory",
+      "fbx": "emotes/Victory.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "waving_2",
+      "fbx": "emotes/Waving 2.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "waving_someone_over_while_seated",
+      "fbx": "emotes/Waving Someone Over While Seated.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "waving",
+      "fbx": "emotes/Waving.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "weight_shift",
+      "fbx": "emotes/Weight Shift.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "whatever_gesture",
+      "fbx": "emotes/Whatever Gesture.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "yawn",
+      "fbx": "emotes/Yawn.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
+    },
+    {
+      "id": "yelling",
+      "fbx": "emotes/Yelling.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo in-place emote"
     }
   ]
 }
