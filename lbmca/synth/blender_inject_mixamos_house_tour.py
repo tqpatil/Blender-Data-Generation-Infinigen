@@ -1731,11 +1731,23 @@ def main():
                         for kp in fc.keyframe_points:
                             kp.interpolation = "LINEAR"
             ex, ey = xs[min(n_move - 1, len(xs) - 1)], ys[min(n_move - 1, len(ys) - 1)]
+            # Continuity diagnostics: detect teleports in baked root XY.
+            max_step = 0.0
+            for i in range(1, len(xs)):
+                step = math.hypot(float(xs[i]) - float(xs[i - 1]), float(ys[i]) - float(ys[i - 1]))
+                if step > max_step:
+                    max_step = step
+            hold_ok = int(n_move) < int(n_out) and abs(float(xs[-1]) - float(ex)) < 1e-3 and abs(
+                float(ys[-1]) - float(ey)
+            ) < 1e-3
             walk_meta = {
                 "enabled": True,
                 "mode": "validated_wander",
                 "moved_m": round(float(total_m), 3),
                 "n_legs": len(legs),
+                "legs_continuous": bool(legs_are_continuous(legs)),
+                "max_baked_step_m": round(float(max_step), 4),
+                "hold_at_end": bool(hold_ok or int(n_move) >= int(n_out)),
                 "endpoint": [float(ex), float(ey)],
                 "n_move_frames": int(n_move),
                 "walk_speed_mps": walk_speed,
