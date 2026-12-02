@@ -410,14 +410,14 @@ def doorway_frame(portal: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.
         [
             0.5 * float(portal.get("width") or 0.95),
             0.5 * float(portal.get("height") or 2.05),
-            0.08,  # default ±0.08m along portal normal; overridden by thickness args
+            0.10,  # default ±0.10m along portal normal; overridden by thickness args
         ],
         dtype=np.float64,
     )
     return center, tangent, up, normal, half
 
 
-def doorway_slab_bounds(portal: dict, *, thickness: float = 0.16) -> tuple[np.ndarray, np.ndarray]:
+def doorway_slab_bounds(portal: dict, *, thickness: float = 0.20) -> tuple[np.ndarray, np.ndarray]:
     """Axis-aligned world AABB around the oriented doorway slab (debug/fallback)."""
     center, tangent, up, normal, half = doorway_frame(portal)
     half_t = 0.5 * float(thickness)
@@ -468,7 +468,7 @@ def ray_obb_doorway_t(
     direction: np.ndarray,
     portal: dict,
     *,
-    thickness: float = 0.16,
+    thickness: float = 0.20,
 ) -> float | None:
     """Nearest positive ray hit against an oriented doorway rectangle extruded ±thickness/2."""
     center, tangent, up, normal, _half = doorway_frame(portal)

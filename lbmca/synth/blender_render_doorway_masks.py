@@ -34,7 +34,7 @@ def _parse(argv=None):
     ap.add_argument("--meta-out", default="")
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--depth-eps", type=float, default=0.02)
-    ap.add_argument("--mask-pad-m", type=float, default=0.04)
+    ap.add_argument("--mask-pad-m", type=float, default=0.06)
     ap.add_argument("--dilate-px", type=int, default=0)
     ap.add_argument("--alpha", type=float, default=0.38)
     return ap.parse_args(argv)
@@ -313,7 +313,7 @@ def main(argv=None):
                 depth_eps=float(args.depth_eps),
                 stride=int(args.stride),
                 value=1,
-                slab_thickness=0.16,
+                slab_thickness=0.20,
                 dilate_px=int(args.dilate_px),
             )
 

@@ -244,7 +244,7 @@ def test_chord_clear_rejects_wall_bound_endpoint():
 
 def test_doorway_slab_ray_and_dilate():
     portal = _door_at_x3()
-    lo, hi = doorway_slab_bounds(portal, thickness=0.16)
+    lo, hi = doorway_slab_bounds(portal, thickness=0.20)
     assert lo[0] < 3.0 < hi[0]
     t = ray_aabb_t(
         np.array([0.0, 0.0, 1.05]),
@@ -257,14 +257,14 @@ def test_doorway_slab_ray_and_dilate():
         np.array([0.0, 0.0, 1.05]),
         np.array([1.0, 0.0, 0.0]),
         portal,
-        thickness=0.16,
+        thickness=0.20,
     )
     assert t_obb is not None and 2.8 < t_obb < 3.2
     # Oblique ray still hits the oriented slab (AABB would be looser / wrong).
     origin = np.array([0.0, -0.8, 1.05])
     direction = np.array([3.0, 0.8, 0.0])
     direction = direction / np.linalg.norm(direction)
-    t_oblique = ray_obb_doorway_t(origin, direction, portal, thickness=0.16)
+    t_oblique = ray_obb_doorway_t(origin, direction, portal, thickness=0.20)
     assert t_oblique is not None and t_oblique > 0.5
     m = np.zeros((8, 8), dtype=np.uint8)
     m[3, 3] = 1
@@ -363,7 +363,11 @@ def test_edge_on_doorway_still_projects_or_fallback():
 
 
 def test_wander_legs_are_continuous_no_teleport():
-    from lbmca.synth.blender_inject_mixamos_house_tour import legs_are_continuous
+    from lbmca.synth.blender_inject_mixamos_house_tour import (
+        legs_are_continuous,
+        max_allowed_bake_step_m,
+        max_baked_step_m,
+    )
 
     continuous = [
         (0.0, 0.0, 1.0, 0.0, 1.0),
@@ -379,3 +383,12 @@ def test_wander_legs_are_continuous_no_teleport():
         (0.0, 0.0, 1.0, 0.0, 1.0),  # jump back to start
     ]
     assert not legs_are_continuous(teleport)
+
+    xs = [0.0, 0.03, 0.06, 0.09]
+    ys = [0.0, 0.0, 0.0, 0.0]
+    assert max_baked_step_m(xs, ys) < 0.04
+    xs_tele = [0.0, 0.03, 5.0]  # snap toward start region
+    ys_tele = [0.0, 0.0, 0.0]
+    assert max_baked_step_m(xs_tele, ys_tele) > 1.0
+    assert max_allowed_bake_step_m(0.72, 24.0) <= 0.08 + 1e-9
+    assert max_allowed_bake_step_m(1.2, 24.0) >= 0.12
