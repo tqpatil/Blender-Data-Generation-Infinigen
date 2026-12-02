@@ -34,7 +34,8 @@ def _parse(argv=None):
     ap.add_argument("--meta-out", default="")
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--depth-eps", type=float, default=0.08)
-    ap.add_argument("--near-face-offset", type=float, default=0.10)
+    ap.add_argument("--mask-pad-m", type=float, default=0.12)
+    ap.add_argument("--dilate-px", type=int, default=2)
     ap.add_argument("--alpha", type=float, default=0.38)
     return ap.parse_args(argv)
 
@@ -129,7 +130,7 @@ def _measure_portal_opening(scene, depsgraph, portal: dict, rooms_by_id: dict[in
             shift = 0.5 * (d_pos - d_neg)
             cx = cx + shift * tx
             cy = cy + shift * ty
-            out["width"] = float(min(2.5, max(0.65, d_pos + d_neg + 0.06)))
+            out["width"] = float(min(2.5, max(0.65, d_pos + d_neg)))
 
     # Multi-offset floor (-Z) and lintel (+Z) probing from refined XY.
     bot_vals: list[float] = []
@@ -148,7 +149,7 @@ def _measure_portal_opening(scene, depsgraph, portal: dict, rooms_by_id: dict[in
     h_meas = z_top - z_bot
     if 1.6 <= h_meas <= 2.8:
         cz = 0.5 * (z_bot + z_top)
-        out["height"] = float(min(2.8, max(1.8, h_meas + 0.06)))
+        out["height"] = float(min(2.8, max(1.8, h_meas)))
     out["center"] = [float(cx), float(cy), float(cz)]
     return out
 
@@ -220,7 +221,17 @@ def main(argv=None):
     scene.frame_set(1)
     bpy.context.view_layer.update()
     struct_deps = bpy.context.evaluated_depsgraph_get()
-    portals = [_measure_portal_opening(scene, struct_deps, p, rooms_by_id=rooms_by_id) for p in portals]
+    pad_m = float(args.mask_pad_m)
+    measured = [
+        _measure_portal_opening(scene, struct_deps, raw, rooms_by_id=rooms_by_id)
+        for raw in portals
+    ]
+    portals = []
+    for p in measured:
+        pp = dict(p)
+        pp["width"] = float(min(2.5, max(0.65, float(pp.get("width") or 0.95) + pad_m)))
+        pp["height"] = float(min(2.8, max(1.8, float(pp.get("height") or 2.05) + pad_m)))
+        portals.append(pp)
 
     for obj, prev_hide in hidden_actors:
         obj.hide_viewport = prev_hide
@@ -231,7 +242,6 @@ def main(argv=None):
     stacked = np.zeros((len(frames), h, w), dtype=np.uint8)
     overlay_rgb = (0, 220, 255)
     alpha = float(args.alpha)
-    near_face_offset = float(args.near_face_offset)
     n_nonempty = 0
 
     for idx, fp in enumerate(frames):
@@ -244,7 +254,6 @@ def main(argv=None):
         depsgraph = bpy.context.evaluated_depsgraph_get()
 
         c2w = np.asarray(cam.matrix_world, dtype=np.float64)
-        cam_pos = c2w[:3, 3]
         fx, fy, cx_i, cy_i = _blender_intrinsics(cam, w, h)
 
         def _ray_blocked(origin, direction, max_dist: float) -> bool:
@@ -258,21 +267,9 @@ def main(argv=None):
 
         mask01 = np.zeros((h, w), dtype=np.uint8)
         for p in portals:
-            # Shift evaluation plane to the camera-facing side of the wall so
-            # Inf2 wall thickness / doorframe casing never self-occludes oblique views.
-            p_eval = p
-            if near_face_offset > 0.0:
-                pc = np.asarray(p["center"], dtype=np.float64)
-                pn = np.asarray(p["normal"], dtype=np.float64)
-                pn_norm = float(np.linalg.norm(pn)) or 1.0
-                pn = pn / pn_norm
-                sign = 1.0 if float(np.dot(cam_pos - pc, pn)) >= 0.0 else -1.0
-                # Only shift if camera is farther than the offset from the plane.
-                if abs(float(np.dot(cam_pos - pc, pn))) > near_face_offset + 0.05:
-                    p_eval = dict(p)
-                    p_eval["center"] = (pc + (sign * near_face_offset) * pn).tolist()
+            # Simple 2D frustum gate: project enlarged doorway quad; skip if off-screen.
             poly = project_doorway_quad(
-                p_eval,
+                p,
                 c2w=c2w,
                 fx=fx,
                 fy=fy,
@@ -288,7 +285,7 @@ def main(argv=None):
                 continue
             rasterize_polygon_with_occlusion(
                 mask01,
-                p_eval,
+                p,
                 poly,
                 c2w=c2w,
                 fx=fx,
@@ -300,6 +297,8 @@ def main(argv=None):
                 depth_eps=float(args.depth_eps),
                 stride=int(args.stride),
                 value=1,
+                slab_thickness=0.20,
+                dilate_px=int(args.dilate_px),
             )
 
         stacked[idx] = mask01

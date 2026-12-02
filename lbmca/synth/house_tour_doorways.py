@@ -397,6 +397,88 @@ def rasterize_polygon(mask: np.ndarray, poly: list[tuple[float, float]], value: 
                 mask[y, x_a : x_b + 1] = value
 
 
+def doorway_slab_bounds(portal: dict, *, thickness: float = 0.20) -> tuple[np.ndarray, np.ndarray]:
+    """Axis-aligned world AABB for a thin doorway opening slab."""
+    center = np.asarray(portal["center"], dtype=np.float64)
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal)) or 1.0
+    normal = normal / nlen
+    tx, ty = -float(normal[1]), float(normal[0])
+    tlen = math.hypot(tx, ty) or 1.0
+    tx, ty = tx / tlen, ty / tlen
+    half_w = 0.5 * float(portal.get("width") or 0.95)
+    half_h = 0.5 * float(portal.get("height") or 2.05)
+    half_t = 0.5 * float(thickness)
+    corners = []
+    for s in (-1.0, 1.0):
+        for vz in (-1.0, 1.0):
+            for st in (-1.0, 1.0):
+                corners.append(
+                    center
+                    + s * half_w * np.array([tx, ty, 0.0])
+                    + vz * half_h * np.array([0.0, 0.0, 1.0])
+                    + st * half_t * normal
+                )
+    arr = np.asarray(corners, dtype=np.float64)
+    return arr.min(axis=0), arr.max(axis=0)
+
+
+def ray_aabb_t(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    aabb_min: np.ndarray,
+    aabb_max: np.ndarray,
+) -> float | None:
+    """Nearest positive ray-AABB intersection distance, or None."""
+    tmin = -1e30
+    tmax = 1e30
+    for i in range(3):
+        o = float(origin[i])
+        d = float(direction[i])
+        lo = float(aabb_min[i])
+        hi = float(aabb_max[i])
+        if abs(d) < 1e-12:
+            if o < lo or o > hi:
+                return None
+            continue
+        inv = 1.0 / d
+        t1 = (lo - o) * inv
+        t2 = (hi - o) * inv
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    if tmax < 0.05:
+        return None
+    hit = tmin if tmin > 0.05 else tmax
+    return float(hit) if hit > 0.05 else None
+
+
+def dilate_mask(mask: np.ndarray, px: int = 2) -> np.ndarray:
+    """Binary dilate a 2D uint8 mask by ``px`` pixels (square kernel)."""
+    if px <= 0:
+        return mask
+    h, w = mask.shape[:2]
+    src = (mask > 0).astype(np.uint8)
+    out = src.copy()
+    for dy in range(-px, px + 1):
+        for dx in range(-px, px + 1):
+            if dx == 0 and dy == 0:
+                continue
+            y0 = max(0, dy)
+            y1 = min(h, h + dy)
+            x0 = max(0, dx)
+            x1 = min(w, w + dx)
+            sy0 = max(0, -dy)
+            sy1 = sy0 + (y1 - y0)
+            sx0 = max(0, -dx)
+            sx1 = sx0 + (x1 - x0)
+            out[y0:y1, x0:x1] = np.maximum(out[y0:y1, x0:x1], src[sy0:sy1, sx0:sx1])
+    return out
+
+
 def rasterize_polygon_with_occlusion(
     mask: np.ndarray,
     portal: dict,
@@ -413,15 +495,16 @@ def rasterize_polygon_with_occlusion(
     depth_eps: float = 0.08,
     stride: int = 1,
     value: int = 1,
+    slab_thickness: float = 0.20,
+    dilate_px: int = 0,
 ) -> int:
-    """Fill visible pixels of a doorway quad into ``mask``.
+    """Fill visible doorway pixels into a 2D mask via frustum poly + camera rays.
 
-    A pixel inside ``poly`` is marked ``value`` only if nothing occludes the
-    doorway plane along that camera ray:
-    - If ``depth_map`` (H, W) is given: visible iff ``depth_map[y, x] >= d_portal - depth_eps``.
-    - If ``ray_blocked_fn(origin, direction, max_dist) -> bool`` is given:
-      visible iff ``not ray_blocked_fn(cam_pos, ray_dir, d_portal - depth_eps)``.
-    Returns the number of visible pixels written.
+    1. Rasterize the projected 2D doorway polygon (frustum gate already applied).
+    2. For each candidate pixel, intersect the camera ray with a thin doorway
+       slab/AABB; mark visible iff the ray hits the slab and nothing blocks it
+       before ``t_hit - depth_eps``.
+    3. Optionally dilate the binary result by ``dilate_px`` pixels.
     """
     h, w = mask.shape[:2]
     if len(poly) < 3:
@@ -432,142 +515,63 @@ def rasterize_polygon_with_occlusion(
     if len(ys) == 0:
         return 0
 
-    center = np.asarray(portal["center"], dtype=np.float64)
-    normal = np.asarray(portal["normal"], dtype=np.float64)
-    nlen = float(np.linalg.norm(normal)) or 1.0
-    normal = normal / nlen
+    aabb_min, aabb_max = doorway_slab_bounds(portal, thickness=float(slab_thickness))
     c2w = np.asarray(c2w, dtype=np.float64)
     cam_pos = c2w[:3, 3]
     R = c2w[:3, :3]
 
-    # Compute world-space ray directions for candidate pixels.
     u = xs.astype(np.float64) + 0.5
     v = ys.astype(np.float64) + 0.5
     if blender_cam:
-        # Blender cam: +X right, +Y up, -Z forward.
         dirs_cam = np.stack([(u - cx) / fx, -(v - cy) / fy, -np.ones_like(u)], axis=-1)
     else:
-        # OpenCV cam: +X right, +Y down, +Z forward.
         dirs_cam = np.stack([(u - cx) / fx, (v - cy) / fy, np.ones_like(u)], axis=-1)
     dirs_world = dirs_cam @ R.T
     norms = np.linalg.norm(dirs_world, axis=-1, keepdims=True)
     dirs_world = dirs_world / np.maximum(norms, 1e-12)
 
-    # Ray-plane intersection distance t along unit ray.
-    denom = dirs_world @ normal
-    numer = float(np.dot(center - cam_pos, normal))
-    valid = np.abs(denom) > 1e-6
-    t_ray = np.where(valid, numer / np.where(valid, denom, 1.0), -1.0)
-    valid = valid & (t_ray > 0.15)
+    t_hit = np.full(len(xs), -1.0, dtype=np.float64)
+    for k in range(len(xs)):
+        hit = ray_aabb_t(cam_pos, dirs_world[k], aabb_min, aabb_max)
+        if hit is not None:
+            t_hit[k] = float(hit)
+    valid = t_hit > 0.15
     if not np.any(valid):
         return 0
 
+    out = np.zeros((h, w), dtype=np.uint8)
     written = 0
     if depth_map is not None:
-        # Convert ray distance to camera-Z depth if needed: z = t * |z_cam_unit|
         z_cam = np.abs(dirs_cam[:, 2]) / np.maximum(norms[:, 0], 1e-12)
-        d_portal = t_ray * z_cam
+        d_portal = t_hit * z_cam
         d_scene = depth_map[ys, xs]
         vis = valid & (d_scene >= (d_portal - float(depth_eps)))
         if np.any(vis):
-            mask[ys[vis], xs[vis]] = value
-            written = int(np.count_nonzero(vis))
-        return written
-
-    if ray_blocked_fn is not None:
+            out[ys[vis], xs[vis]] = 1
+    elif ray_blocked_fn is not None:
         step = max(1, int(stride))
-        if step == 1:
-            # Coarse-to-fine 2x2 -> 1x1 adaptive raycasting:
-            # avoids skipping narrow oblique doorway strips while keeping exact stride-1 edges.
-            valid_idx = np.nonzero(valid)[0]
-            if len(valid_idx) == 0:
-                return 0
-            idx_map = np.full((h, w), -1, dtype=np.int32)
-            idx_map[ys[valid_idx], xs[valid_idx]] = valid_idx
+        for k in np.nonzero(valid)[0]:
+            yk, xk = int(ys[k]), int(xs[k])
+            if step > 1 and ((yk % step) != 0 or (xk % step) != 0):
+                continue
+            dist_check = float(t_hit[k]) - float(depth_eps)
+            if dist_check <= 0.05 or not ray_blocked_fn(cam_pos, dirs_world[k], dist_check):
+                if step == 1:
+                    out[yk, xk] = 1
+                else:
+                    out[yk : min(h, yk + step), xk : min(w, xk + step)] = 1
+        if step > 1:
+            out = ((out > 0) & (cand > 0)).astype(np.uint8)
+    else:
+        out[ys[valid], xs[valid]] = 1
 
-            y_min = int(ys[valid_idx].min())
-            y_max = int(ys[valid_idx].max())
-            x_min = int(xs[valid_idx].min())
-            x_max = int(xs[valid_idx].max())
-
-            coarse = 2
-            cy0 = (y_min // coarse) * coarse
-            cx0 = (x_min // coarse) * coarse
-            # Cache coarse corner results: -1 uncomputed, 0 blocked, 1 visible.
-            gh = (y_max - cy0) // coarse + 2
-            gw = (x_max - cx0) // coarse + 2
-            grid = np.full((gh, gw), -1, dtype=np.int8)
-
-            def _eval_pixel(py: int, px: int) -> int:
-                k = int(idx_map[py, px])
-                if k < 0:
-                    return -1
-                dist_check = float(t_ray[k]) - float(depth_eps)
-                if dist_check <= 0.05 or not ray_blocked_fn(cam_pos, dirs_world[k], dist_check):
-                    return 1
-                return 0
-
-            for gy in range(gh):
-                py = cy0 + gy * coarse
-                if py >= h:
-                    continue
-                for gx in range(gw):
-                    px = cx0 + gx * coarse
-                    if px >= w:
-                        continue
-                    grid[gy, gx] = _eval_pixel(py, px)
-
-            out_mask = np.zeros((h, w), dtype=np.uint8)
-            for gy in range(gh - 1):
-                py0 = cy0 + gy * coarse
-                py1 = min(h, py0 + coarse)
-                if py0 > y_max or py1 <= y_min:
-                    continue
-                for gx in range(gw - 1):
-                    px0 = cx0 + gx * coarse
-                    px1 = min(w, px0 + coarse)
-                    if px0 > x_max or px1 <= x_min:
-                        continue
-                    block_idx = idx_map[py0:py1, px0:px1]
-                    if not np.any(block_idx >= 0):
-                        continue
-                    c00 = grid[gy, gx]
-                    c01 = grid[gy, gx + 1]
-                    c10 = grid[gy + 1, gx]
-                    c11 = grid[gy + 1, gx + 1]
-                    if c00 == 1 and c01 == 1 and c10 == 1 and c11 == 1:
-                        out_mask[py0:py1, px0:px1] = (block_idx >= 0).astype(np.uint8)
-                    elif c00 == 0 and c01 == 0 and c10 == 0 and c11 == 0:
-                        continue
-                    else:
-                        for py in range(py0, py1):
-                            for px in range(px0, px1):
-                                if idx_map[py, px] >= 0 and _eval_pixel(py, px) == 1:
-                                    out_mask[py, px] = 1
-            vis_mask = out_mask > 0
-            if np.any(vis_mask):
-                mask[vis_mask] = value
-                written = int(np.count_nonzero(vis_mask))
-            return written
-        else:
-            # Evaluate on a stride x stride grid and fill local blocks.
-            grid_mask = np.zeros((h, w), dtype=np.uint8)
-            for k in np.nonzero(valid)[0]:
-                yk, xk = int(ys[k]), int(xs[k])
-                if (yk % step) != 0 or (xk % step) != 0:
-                    continue
-                dist_check = float(t_ray[k]) - float(depth_eps)
-                if dist_check <= 0.05 or not ray_blocked_fn(cam_pos, dirs_world[k], dist_check):
-                    y1 = min(h, yk + step)
-                    x1 = min(w, xk + step)
-                    grid_mask[yk:y1, xk:x1] = 1
-            vis_mask = (cand > 0) & (grid_mask > 0)
-            mask[vis_mask] = value
-            written = int(np.count_nonzero(vis_mask))
-        return written
-
-    mask[ys[valid], xs[valid]] = value
-    return int(np.count_nonzero(valid))
+    if dilate_px > 0:
+        out = dilate_mask(out, px=int(dilate_px))
+    vis = out > 0
+    if np.any(vis):
+        mask[vis] = value
+        written = int(np.count_nonzero(vis))
+    return written
 
 
 def save_doorway_masks_tensor(masks_thw: np.ndarray, out_path: Path) -> dict[str, Any]:

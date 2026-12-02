@@ -316,6 +316,31 @@ def _is_standing_emote_clip(path: Path) -> bool:
     return not any(b in stem for b in bad)
 
 
+def _forward_headroom_ok(
+    tx: float,
+    ty: float,
+    z_hit: float,
+    dx: float,
+    dy: float,
+    *,
+    clearance_ok,
+    floor_hit_ok,
+    radius: float,
+    offsets: tuple[float, ...] = (0.35, 0.70, 1.05),
+) -> bool:
+    """True if points ahead of (tx, ty) along travel stay clear and floored."""
+    dn = max(math.hypot(dx, dy), 1e-6)
+    ux, uy = dx / dn, dy / dn
+    for off in offsets:
+        ix = tx + ux * float(off)
+        iy = ty + uy * float(off)
+        if floor_hit_ok(ix, iy, float(z_hit)) is None:
+            return False
+        if not clearance_ok(ix, iy, float(z_hit), radius=radius):
+            return False
+    return True
+
+
 def _chord_clear(
     sx: float,
     sy: float,
@@ -331,6 +356,8 @@ def _chord_clear(
     segment_clear,
     floor_hit_ok,
     radius: float,
+    min_wall_clearance_fn=None,
+    require_forward_headroom: bool = True,
 ) -> bool:
     dist = math.hypot(tx - sx, ty - sy)
     if dist < 0.65 or dist > 8.5:
@@ -346,7 +373,24 @@ def _chord_clear(
         return False
     if not clearance_ok(tx, ty, float(z_hit), radius=radius):
         return False
+    # Endpoint must sit in open interior space, not flush against a wall.
+    if min_wall_clearance_fn is not None:
+        open_end = float(min_wall_clearance_fn(tx, ty, float(z_hit)))
+        if open_end < max(0.85, float(radius) + 0.15):
+            return False
     if not segment_clear(sx, sy, tx, ty, float(z_hit), margin=0.22, height=0.9):
+        return False
+    # Require open space ahead of the destination so the walker never marches into a wall.
+    if require_forward_headroom and not _forward_headroom_ok(
+        tx,
+        ty,
+        float(z_hit),
+        tx - sx,
+        ty - sy,
+        clearance_ok=clearance_ok,
+        floor_hit_ok=floor_hit_ok,
+        radius=radius,
+    ):
         return False
     steps = max(6, int(dist / 0.22))
     support_r = min(0.42, max(0.20, float(radius) * 0.35))
@@ -391,11 +435,17 @@ def _find_safe_chord(
     floor_hit_ok,
     radius: float = 0.78,
     tries: int = 40,
+    min_wall_clearance_fn=None,
+    prefer_xy: tuple[float, float] | None = None,
 ):
-    """Return (tx, ty, walk_m) for a long open-space one-way chord, or None."""
+    """Return (tx, ty, walk_m, open_m) for a long open-space one-way chord, or None."""
     cands = []
     for _ in range(max(24, int(tries))):
         ang = rng.uniform(0.0, math.tau)
+        # Bias ~40% of samples toward room interior / preferred open point.
+        if prefer_xy is not None and rng.random() < 0.40:
+            px, py = prefer_xy
+            ang = math.atan2(py - sy, px - sx) + rng.uniform(-0.55, 0.55)
         walk_m = rng.uniform(2.0, 7.5)
         tx = sx + math.cos(ang) * walk_m
         ty = sy + math.sin(ang) * walk_m
@@ -413,16 +463,25 @@ def _find_safe_chord(
             segment_clear=segment_clear,
             floor_hit_ok=floor_hit_ok,
             radius=radius,
+            min_wall_clearance_fn=min_wall_clearance_fn,
         ):
-            cands.append((tx, ty, walk_m))
+            open_m = (
+                float(min_wall_clearance_fn(tx, ty, float(z_hit)))
+                if min_wall_clearance_fn is not None
+                else 1.0
+            )
+            cands.append((tx, ty, walk_m, open_m))
     if not cands:
-        # Shorter fallback so we still get some permanent travel.
+        # Short fallback only when destination is still clearly open ahead.
         for _ in range(20):
             ang = rng.uniform(0.0, math.tau)
-            walk_m = rng.uniform(0.7, 2.4)
+            if prefer_xy is not None and rng.random() < 0.50:
+                px, py = prefer_xy
+                ang = math.atan2(py - sy, px - sx) + rng.uniform(-0.40, 0.40)
+            walk_m = rng.uniform(1.2, 2.4)
             tx = sx + math.cos(ang) * walk_m
             ty = sy + math.sin(ang) * walk_m
-            if _chord_clear(
+            if not _chord_clear(
                 sx,
                 sy,
                 tx,
@@ -436,12 +495,33 @@ def _find_safe_chord(
                 segment_clear=segment_clear,
                 floor_hit_ok=floor_hit_ok,
                 radius=radius,
+                min_wall_clearance_fn=min_wall_clearance_fn,
             ):
-                cands.append((tx, ty, walk_m))
+                continue
+            open_m = (
+                float(min_wall_clearance_fn(tx, ty, float(z_hit)))
+                if min_wall_clearance_fn is not None
+                else 1.0
+            )
+            if open_m < 1.0:
+                continue
+            if not _forward_headroom_ok(
+                tx,
+                ty,
+                float(z_hit),
+                tx - sx,
+                ty - sy,
+                clearance_ok=clearance_ok,
+                floor_hit_ok=floor_hit_ok,
+                radius=radius,
+                offsets=(0.35, 0.70, 1.05),
+            ):
+                continue
+            cands.append((tx, ty, walk_m, open_m))
     if not cands:
         return None
-    # Prefer longer clear chords for lasting one-way travel.
-    cands.sort(key=lambda c: c[2], reverse=True)
+    # Prefer longer chords that end in more open space.
+    cands.sort(key=lambda c: (c[2] + 0.85 * c[3]), reverse=True)
     return cands[0]
 
 
@@ -463,24 +543,29 @@ def _find_wander_path(
     n_out: int,
     fps: float,
     max_legs: int = 36,
+    min_wall_clearance_fn=None,
+    prefer_xy: tuple[float, float] | None = None,
+    interior_waypoints: list[tuple[float, float]] | None = None,
 ):
-    """Chain clearance chords into a multi-leg wander. Return (legs, total_m) or None.
+    """Chain open-space chords into a multi-leg wander. Return (legs, total_m) or None.
 
     Each leg is ``(ax, ay, bx, by, walk_m)``. Rejects paths that are too short
-    to cover a meaningful fraction of the tour.
+    or that would march the walker into a wall.
     """
-    # Cover the full output clock. Revisit safe corridors when necessary, but
-    # never accept a short route that leaves a walk cycle playing at a wall.
     target_m = max(8.0, 1.05 * float(walk_speed) * (float(n_out) / max(fps, 1e-3)))
     legs: list[tuple[float, float, float, float, float]] = []
     cx, cy = float(sx), float(sy)
     total = 0.0
     prev_dir = None
-    # Other actor starts remain blocked; this actor may revisit its own safe route.
     block_xy = list(used_xy)
+    open_waypoints: list[tuple[float, float]] = []
+    if prefer_xy is not None:
+        open_waypoints.append((float(prefer_xy[0]), float(prefer_xy[1])))
+    for wp in interior_waypoints or []:
+        open_waypoints.append((float(wp[0]), float(wp[1])))
+
     for _ in range(max(4, int(max_legs))):
         chord = None
-        # Avoid immediate reversals; a readable route keeps its general heading.
         for _attempt in range(8):
             cand = _find_safe_chord(
                 cx,
@@ -496,10 +581,12 @@ def _find_wander_path(
                 floor_hit_ok=floor_hit_ok,
                 radius=radius,
                 tries=30,
+                min_wall_clearance_fn=min_wall_clearance_fn,
+                prefer_xy=prefer_xy,
             )
             if cand is None:
                 continue
-            tx, ty, wm = cand
+            tx, ty, wm, _open = cand
             dx, dy = tx - cx, ty - cy
             dn = max(math.hypot(dx, dy), 1e-6)
             direction = (dx / dn, dy / dn)
@@ -512,31 +599,86 @@ def _find_wander_path(
             break
         if chord is None:
             break
-        tx, ty, wm = chord
+        tx, ty, wm, _open = chord
         legs.append((cx, cy, float(tx), float(ty), float(wm)))
         total += float(wm)
         cx, cy = float(tx), float(ty)
         if total >= target_m:
             break
-    # If we found at least one safe open lane (>=1.2m) in the room but hit the
-    # room boundary before target_m, patrol back-and-forth along those validated
-    # legs so the walker stays inside the room (and in camera view) without
-    # clipping furniture.
+
+    # Prefer cycling among open interior waypoints instead of wall-facing ping-pong.
+    if legs and total >= 1.2 and total < target_m and len(open_waypoints) >= 2:
+        wps = list(open_waypoints)
+        rng.shuffle(wps)
+        wp_i = 0
+        while total < target_m and len(legs) < max(max_legs * 2, 48):
+            tx, ty = wps[wp_i % len(wps)]
+            wp_i += 1
+            if math.hypot(tx - cx, ty - cy) < 0.75:
+                continue
+            if not _chord_clear(
+                cx,
+                cy,
+                tx,
+                ty,
+                float(z_hit),
+                traj=traj,
+                min_d=min_d,
+                max_d=max_d,
+                used_xy=block_xy,
+                clearance_ok=clearance_ok,
+                segment_clear=segment_clear,
+                floor_hit_ok=floor_hit_ok,
+                radius=radius,
+                min_wall_clearance_fn=min_wall_clearance_fn,
+            ):
+                continue
+            wm = math.hypot(tx - cx, ty - cy)
+            legs.append((cx, cy, float(tx), float(ty), float(wm)))
+            total += float(wm)
+            prev_dir = ((tx - cx) / max(wm, 1e-6), (ty - cy) / max(wm, 1e-6))
+            cx, cy = float(tx), float(ty)
+
+    # Only reverse a validated leg when the reverse direction still has open headroom.
     if legs and total >= 1.2 and total < target_m:
         base_legs = list(legs)
         reverse_phase = True
         while total < target_m and len(legs) < max(max_legs * 2, 48):
-            seq = reversed(base_legs) if reverse_phase else base_legs
+            added = False
+            seq = list(reversed(base_legs)) if reverse_phase else list(base_legs)
             for ax, ay, bx, by, wm in seq:
                 if reverse_phase:
-                    legs.append((bx, by, ax, ay, wm))
+                    start, end = (bx, by), (ax, ay)
                 else:
-                    legs.append((ax, ay, bx, by, wm))
+                    start, end = (ax, ay), (bx, by)
+                if not _forward_headroom_ok(
+                    end[0],
+                    end[1],
+                    float(z_hit),
+                    end[0] - start[0],
+                    end[1] - start[1],
+                    clearance_ok=clearance_ok,
+                    floor_hit_ok=floor_hit_ok,
+                    radius=radius,
+                ):
+                    continue
+                if min_wall_clearance_fn is not None:
+                    if float(min_wall_clearance_fn(end[0], end[1], float(z_hit))) < max(
+                        0.85, float(radius) + 0.15
+                    ):
+                        continue
+                legs.append((start[0], start[1], end[0], end[1], float(wm)))
                 total += float(wm)
+                added = True
                 if total >= target_m:
                     break
+            if not added:
+                break
             reverse_phase = not reverse_phase
-    if not legs or total < target_m:
+
+    # Accept partial open routes (>=8m or >=70% of target) and hold at an open endpoint.
+    min_accept = min(target_m, max(8.0, 0.70 * target_m))
+    if not legs or total < min_accept:
         return None
     return legs, total
 
@@ -547,11 +689,13 @@ def _bake_wander_track(
     n_out: int,
     walk_speed: float,
     fps: float,
+    hold_yaw: float | None = None,
 ):
     """Keyframe XY/yaw along wander legs. Returns (xs, ys, yaws, n_move).
 
     Moving frames use the walk cycle; leftover frames hold final XY (frozen
-    pose — never loop a walk cycle in place).
+    pose — never loop a walk cycle in place). Hold yaw faces open space when
+    provided so the actor does not stand facing a wall.
     """
     from lbmca.synth.mixamo_actor import face_yaw_from_tangent
 
@@ -572,15 +716,13 @@ def _bake_wander_track(
             break
     n_move = len(xs)
     if n_move == 0:
-        # Should not happen if legs validated; pad stationary.
         ax, ay, bx, by, _wm = legs[0]
-        face = face_yaw_from_tangent((bx - ax, by - ay))
+        face = float(hold_yaw) if hold_yaw is not None else face_yaw_from_tangent((bx - ax, by - ay))
         while len(xs) < n_out:
             xs.append(ax)
             ys.append(ay)
             raw_yaws.append(float(face))
         return xs, ys, raw_yaws, 0
-    # Unwrap and rate-limit turns so corners are gradual and predictable.
     yaws: list[float] = [raw_yaws[0]]
     max_step = math.radians(4.0)
     for target in raw_yaws[1:]:
@@ -589,10 +731,20 @@ def _bake_wander_track(
         delta = max(-max_step, min(max_step, delta))
         yaws.append(prev + delta)
     hx, hy, hyaw = xs[-1], ys[-1], yaws[-1]
-    while len(xs) < n_out:
-        xs.append(hx)
-        ys.append(hy)
-        yaws.append(hyaw)
+    if hold_yaw is not None:
+        target_hold = float(hold_yaw)
+        while len(xs) < n_out:
+            delta = (target_hold - hyaw + math.pi) % (2.0 * math.pi) - math.pi
+            delta = max(-max_step, min(max_step, delta))
+            hyaw = hyaw + delta
+            xs.append(hx)
+            ys.append(hy)
+            yaws.append(hyaw)
+    else:
+        while len(xs) < n_out:
+            xs.append(hx)
+            ys.append(hy)
+            yaws.append(hyaw)
     return xs, ys, yaws, n_move
 
 
@@ -1194,6 +1346,23 @@ def main():
                 planning_radius = min(
                     1.0, max(0.78, float(envelope_radius) * 0.82)
                 )
+                room_rec = next((r for r in rooms if int(r["id"]) == room_id), None)
+                prefer_xy = None
+                interior_wps: list[tuple[float, float]] = []
+                if room_rec is not None:
+                    c = room_rec.get("center") or [sx, sy, 0.0]
+                    prefer_xy = (float(c[0]), float(c[1]))
+                    for sample in sample_room_interior_points(
+                        [room_rec], rng=rng, n_per_room=12, margin=0.40
+                    ):
+                        wx, wy = float(sample["x"]), float(sample["y"])
+                        if min_wall_clearance(wx, wy, float(z_hit)) < max(
+                            0.85, planning_radius + 0.15
+                        ):
+                            continue
+                        if not _clearance_ok(wx, wy, float(z_hit), radius=planning_radius):
+                            continue
+                        interior_wps.append((wx, wy))
                 path = _find_wander_path(
                     sx,
                     sy,
@@ -1210,6 +1379,9 @@ def main():
                     walk_speed=walk_speed,
                     n_out=n_out,
                     fps=fps,
+                    min_wall_clearance_fn=min_wall_clearance,
+                    prefer_xy=prefer_xy,
+                    interior_waypoints=interior_wps,
                 )
                 if path is None:
                     rejects["chord"] += 1
@@ -1339,11 +1511,35 @@ def main():
 
         if role == "walker" and walk_action is not None and wander is not None:
             legs, total_m = wander
+            # Hold facing open space (room center / max clearance), never a wall.
+            end_x, end_y = float(legs[-1][2]), float(legs[-1][3])
+            hold_yaw = None
+            room_rec = next((r for r in rooms if int(r["id"]) == room_id), None)
+            if room_rec is not None:
+                c = room_rec.get("center") or [end_x, end_y, 0.0]
+                from lbmca.synth.mixamo_actor import face_yaw_from_tangent
+
+                hold_yaw = face_yaw_from_tangent((float(c[0]) - end_x, float(c[1]) - end_y))
+            else:
+                best_open = -1.0
+                best_ang = 0.0
+                for k in range(12):
+                    ang = k * (math.tau / 12.0)
+                    px = end_x + math.cos(ang) * 0.85
+                    py = end_y + math.sin(ang) * 0.85
+                    om = float(min_wall_clearance(px, py, float(floor_z)))
+                    if om > best_open:
+                        best_open = om
+                        best_ang = ang
+                from lbmca.synth.mixamo_actor import face_yaw_from_tangent
+
+                hold_yaw = face_yaw_from_tangent((math.cos(best_ang), math.sin(best_ang)))
             xs, ys, yaws, n_move = _bake_wander_track(
                 legs,
                 n_out=n_out,
                 walk_speed=walk_speed,
                 fps=fps,
+                hold_yaw=hold_yaw,
             )
             # Configure skeletal NLA first; root motion lives on a separate Empty.
             set_actor_on_path(arm, meshes, (xs[0], ys[0]), floor_z, yaw=float(yaws[0]))

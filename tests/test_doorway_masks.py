@@ -4,8 +4,11 @@ from pathlib import Path
 import numpy as np
 
 from lbmca.synth.house_tour_doorways import (
+    dilate_mask,
+    doorway_slab_bounds,
     project_doorway_quad,
     rasterize_polygon_with_occlusion,
+    ray_aabb_t,
     save_doorway_masks_tensor,
     snap_doorway_normal,
 )
@@ -202,4 +205,52 @@ def test_chord_clear_rejects_crossing_camera_path():
         segment_clear=always_ok,
         floor_hit_ok=floor_ok,
         radius=0.75,
+        min_wall_clearance_fn=lambda *a, **kw: 1.2,
     )
+
+
+def test_chord_clear_rejects_wall_bound_endpoint():
+    from lbmca.synth.blender_inject_mixamos_house_tour import _chord_clear
+
+    traj = [(0.0, -5.0, 1.5), (0.0, 5.0, 1.5)]
+    always_ok = lambda *a, **kw: True
+    floor_ok = lambda *a, **kw: 0.0
+
+    # Endpoint clearance OK, but no open space ahead of the destination.
+    def clearance_wall_ahead(x, y, z, radius=0.75):
+        # Wall sits just past y=1.5 along +Y travel.
+        return float(y) < 1.55
+
+    assert not _chord_clear(
+        2.0,
+        -1.5,
+        2.0,
+        1.5,
+        0.0,
+        traj=traj,
+        min_d=1.6,
+        max_d=2.8,
+        used_xy=[],
+        clearance_ok=clearance_wall_ahead,
+        segment_clear=always_ok,
+        floor_hit_ok=floor_ok,
+        radius=0.75,
+        min_wall_clearance_fn=lambda *a, **kw: 1.2,
+    )
+
+
+def test_doorway_slab_ray_and_dilate():
+    portal = _door_at_x3()
+    lo, hi = doorway_slab_bounds(portal, thickness=0.20)
+    assert lo[0] < 3.0 < hi[0]
+    t = ray_aabb_t(
+        np.array([0.0, 0.0, 1.05]),
+        np.array([1.0, 0.0, 0.0]),
+        lo,
+        hi,
+    )
+    assert t is not None and 2.8 < t < 3.2
+    m = np.zeros((8, 8), dtype=np.uint8)
+    m[3, 3] = 1
+    d = dilate_mask(m, px=1)
+    assert d[3, 3] == 1 and d[2, 3] == 1 and d[3, 2] == 1
