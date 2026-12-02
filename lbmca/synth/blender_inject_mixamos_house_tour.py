@@ -515,6 +515,24 @@ def _find_wander_path(
         cx, cy = float(tx), float(ty)
         if total >= target_m:
             break
+    # If we found at least one safe open lane (>=1.2m) in the room but hit the
+    # room boundary before target_m, patrol back-and-forth along those validated
+    # legs so the walker stays inside the room (and in camera view) without
+    # clipping furniture.
+    if legs and total >= 1.2 and total < target_m:
+        base_legs = list(legs)
+        reverse_phase = True
+        while total < target_m and len(legs) < max(max_legs * 2, 48):
+            seq = reversed(base_legs) if reverse_phase else base_legs
+            for ax, ay, bx, by, wm in seq:
+                if reverse_phase:
+                    legs.append((bx, by, ax, ay, wm))
+                else:
+                    legs.append((ax, ay, bx, by, wm))
+                total += float(wm)
+                if total >= target_m:
+                    break
+            reverse_phase = not reverse_phase
     if not legs or total < target_m:
         return None
     return legs, total
