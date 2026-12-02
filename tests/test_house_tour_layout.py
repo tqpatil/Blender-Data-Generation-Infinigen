@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import math
+import random
 
 from lbmca.synth.house_tour_layout import (
     assign_room_id,
+    look_target_for_progress,
     longest_true_run,
+    ordered_orbit_room_ids,
+    path_length_xyz,
     point_in_camera_frustum,
+    propose_orbit_ring,
     sample_room_actor_quotas,
     score_trajectory_visibility,
+    select_clearance_orbit_ring,
     select_orbit_waypoints,
+    speed_for_duration,
+    tree_path,
 )
 
 
@@ -78,3 +86,90 @@ def test_visibility_prefers_in_front_of_camera():
     miss = point_in_camera_frustum((-2.0, 0.0, 1.5), (0.0, 0.0, 1.5), 0.0)
     assert hit["visible"] is True
     assert miss["visible"] is False
+
+
+def test_preorder_orbits_unique_no_backtrack_repeats():
+    adjacency = {
+        0: [1, 2],
+        1: [0, 3],
+        2: [0],
+        3: [1],
+    }
+    order, parent = ordered_orbit_room_ids(adjacency, 0, rng=random.Random(7))
+    assert sorted(order) == [0, 1, 2, 3]
+    assert len(order) == len(set(order))
+    assert parent[0] is None
+    # Tree path between consecutive orbit rooms may revisit connectors, but
+    # the orbit list itself never repeats a room.
+    for a, b in zip(order, order[1:]):
+        hop = tree_path(parent, a, b)
+        assert hop[0] == a and hop[-1] == b
+        assert len(hop) >= 2
+
+
+def test_propose_orbit_ring_ordered_and_uniform():
+    ring = propose_orbit_ring((0.0, 0.0), 2.0, height=1.4, n=8, start_angle=0.0)
+    assert len(ring) == 8
+    assert abs(ring[0][0] - 2.0) < 1e-9
+    assert abs(ring[0][1] - 0.0) < 1e-9
+    # Angular steps should be ~45deg.
+    angs = [math.atan2(p[1], p[0]) % (2 * math.pi) for p in ring]
+    for i in range(1, len(angs)):
+        step = (angs[i] - angs[i - 1]) % (2 * math.pi)
+        assert abs(step - (math.pi / 4)) < 1e-6
+
+
+def test_select_clearance_orbit_ring_starts_near_entry():
+    def room_point(_room):
+        # Dense ring of clearance-valid points.
+        i = room_point.i
+        room_point.i += 1
+        ang = 2.0 * math.pi * (i % 24) / 24.0
+        return [2.0 * math.cos(ang), 2.0 * math.sin(ang), 1.4]
+
+    room_point.i = 0
+    entry = [2.0, 0.0]
+    meta = select_clearance_orbit_ring(
+        room_point,
+        room=object(),
+        center_xy=(0.0, 0.0),
+        bounds_xy=[[-3.0, -3.0], [3.0, 3.0]],
+        entry_xy=entry,
+        n=8,
+        n_samples=48,
+        min_waypoints=4,
+    )
+    wps = meta["waypoints"]
+    assert len(wps) >= 4
+    # First waypoint should be near the entry angle ( +X ).
+    assert math.hypot(wps[0][0] - 2.0, wps[0][1] - 0.0) < 0.75
+
+
+def test_speed_for_duration_matches_path_over_30s():
+    pts = [[0.0, 0.0, 1.0], [10.0, 0.0, 1.0], [10.0, 20.0, 1.0]]
+    L = path_length_xyz(pts)
+    assert abs(L - 30.0) < 1e-9
+    speed = speed_for_duration(L, duration_sec=30.0)
+    assert abs(speed - 1.0) < 1e-9
+    # Clamp floors/ceilings.
+    assert speed_for_duration(0.1, duration_sec=30.0) >= 0.08
+    assert speed_for_duration(1000.0, duration_sec=30.0) <= 2.5
+
+
+def test_look_target_for_progress_orbit_vs_transit():
+    segments = [
+        {
+            "kind": "orbit",
+            "path_start_m": 0.0,
+            "path_end_m": 5.0,
+            "look_at": [1.0, 2.0, 1.35],
+        },
+        {
+            "kind": "transit",
+            "path_start_m": 5.0,
+            "path_end_m": 8.0,
+            "look_at": [4.0, 0.0, 1.5],
+        },
+    ]
+    assert look_target_for_progress(segments, 1.0) == (1.0, 2.0, 1.35)
+    assert look_target_for_progress(segments, 6.0) == (4.0, 0.0, 1.5)

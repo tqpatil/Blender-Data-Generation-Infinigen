@@ -183,6 +183,286 @@ def gather_orbit_from_room_point(
     return meta
 
 
+def path_length_xyz(points: Sequence[Sequence[float]]) -> float:
+    if len(points) < 2:
+        return 0.0
+    total = 0.0
+    for i in range(1, len(points)):
+        ax, ay, az = float(points[i - 1][0]), float(points[i - 1][1]), float(points[i - 1][2])
+        bx, by, bz = float(points[i][0]), float(points[i][1]), float(points[i][2])
+        total += math.sqrt((bx - ax) ** 2 + (by - ay) ** 2 + (bz - az) ** 2)
+    return float(total)
+
+
+def speed_for_duration(
+    path_length_m: float,
+    *,
+    duration_sec: float = 30.0,
+    speed_lo: float = 0.08,
+    speed_hi: float = 2.5,
+) -> float:
+    """Constant speed that covers path_length in duration_sec, clamped."""
+    dur = max(1e-3, float(duration_sec))
+    speed = float(path_length_m) / dur
+    return float(min(max(speed, float(speed_lo)), float(speed_hi)))
+
+
+def preorder_spanning_tree(
+    adjacency: dict[int, Sequence[int]],
+    start: int,
+    *,
+    rng: random.Random | None = None,
+) -> tuple[list[int], dict[int, int | None]]:
+    """Randomized DFS preorder and parent map over a connected adjacency dict."""
+    rng = rng or random.Random(0)
+    start = int(start)
+    parent: dict[int, int | None] = {start: None}
+    preorder: list[int] = []
+    stack = [start]
+    seen = {start}
+    # Explicit stack DFS that records preorder on first visit.
+    while stack:
+        rid = stack.pop()
+        if rid in preorder:
+            continue
+        preorder.append(int(rid))
+        nbrs = [int(n) for n in adjacency.get(rid, [])]
+        rng.shuffle(nbrs)
+        for nxt in reversed(nbrs):
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            parent[nxt] = rid
+            stack.append(nxt)
+    return preorder, parent
+
+
+def tree_path(parent: dict[int, int | None], src: int, dst: int) -> list[int]:
+    """Return the unique path src..dst on a tree defined by parent links."""
+    src, dst = int(src), int(dst)
+    if src == dst:
+        return [src]
+    up: dict[int, int | None] = {}
+    cur: int | None = src
+    while cur is not None:
+        up[cur] = parent.get(cur)
+        cur = parent.get(cur)
+    # Climb from dst until hitting the src-root chain.
+    chain_dst = [dst]
+    cur = dst
+    while cur not in up:
+        p = parent.get(cur)
+        if p is None:
+            break
+        cur = p
+        chain_dst.append(cur)
+    meet = chain_dst[-1]
+    chain_src = [src]
+    cur = src
+    while cur != meet:
+        p = parent.get(cur)
+        if p is None:
+            break
+        cur = p
+        chain_src.append(cur)
+    return chain_src + list(reversed(chain_dst[:-1]))
+
+
+def ordered_orbit_room_ids(
+    adjacency: dict[int, Sequence[int]],
+    start: int,
+    *,
+    rng: random.Random | None = None,
+) -> tuple[list[int], dict[int, int | None]]:
+    """Rooms to orbit exactly once, in calm tour order."""
+    preorder, parent = preorder_spanning_tree(adjacency, start, rng=rng)
+    return preorder, parent
+
+
+def inset_orbit_radius(bounds_xy: Sequence[Sequence[float]], *, margin: float = 0.55) -> float:
+    (x0, y0), (x1, y1) = bounds_xy[0], bounds_xy[1]
+    half_w = 0.5 * abs(float(x1) - float(x0))
+    half_h = 0.5 * abs(float(y1) - float(y0))
+    r = min(half_w, half_h) - float(margin)
+    return float(max(0.35, r))
+
+
+def propose_orbit_ring(
+    center_xy: tuple[float, float],
+    radius: float,
+    *,
+    height: float = 1.45,
+    n: int = 10,
+    start_angle: float = 0.0,
+) -> list[list[float]]:
+    """Angularly uniform ring waypoints starting at start_angle."""
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    n = max(3, int(n))
+    out = []
+    for i in range(n):
+        ang = float(start_angle) + 2.0 * math.pi * i / float(n)
+        out.append(
+            [
+                cx + float(radius) * math.cos(ang),
+                cy + float(radius) * math.sin(ang),
+                float(height),
+            ]
+        )
+    return out
+
+
+def select_clearance_orbit_ring(
+    room_point,
+    room,
+    *,
+    center_xy: tuple[float, float],
+    bounds_xy: Sequence[Sequence[float]],
+    entry_xy: Sequence[float] | None = None,
+    n: int = 10,
+    n_samples: int = 96,
+    min_waypoints: int = 5,
+) -> dict[str, Any]:
+    """Build a smooth orbit/arc by snapping clearance-valid samples onto a ring."""
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    radius = inset_orbit_radius(bounds_xy, margin=0.55)
+    start_angle = 0.0
+    if entry_xy is not None:
+        start_angle = math.atan2(float(entry_xy[1]) - cy, float(entry_xy[0]) - cx)
+
+    # Collect clearance-valid samples via Inf2 room_point.
+    samples = []
+    heights = []
+    for _ in range(max(16, int(n_samples))):
+        try:
+            p = room_point(room)
+        except Exception:
+            continue
+        if p is None:
+            continue
+        samples.append([float(p[0]), float(p[1]), float(p[2])])
+        heights.append(float(p[2]))
+    height = (
+        sorted(heights)[len(heights) // 2]
+        if heights
+        else 1.45
+    )
+
+    # For each ring slot, keep the valid sample nearest the ideal ring point.
+    ideal = propose_orbit_ring((cx, cy), radius, height=height, n=n, start_angle=start_angle)
+    slot_pts: list[list[float] | None] = [None] * len(ideal)
+    slot_dist = [1e18] * len(ideal)
+    for p in samples:
+        ang = math.atan2(p[1] - cy, p[0] - cx)
+        # Map angle relative to start_angle into slot index.
+        rel = (ang - start_angle) % (2.0 * math.pi)
+        idx = int(round(rel / (2.0 * math.pi) * len(ideal))) % len(ideal)
+        ix, iy, iz = ideal[idx]
+        d = math.hypot(p[0] - ix, p[1] - iy)
+        # Reject samples that are far from the intended ring.
+        if d > max(0.55, 0.65 * radius):
+            continue
+        if d < slot_dist[idx]:
+            slot_dist[idx] = d
+            slot_pts[idx] = [p[0], p[1], p[2]]
+
+    flags = [pt is not None for pt in slot_pts]
+    start, run = longest_true_run(flags)
+    if run < max(1, int(min_waypoints)):
+        # Fall back to binning whatever clearance samples we have.
+        meta = select_orbit_waypoints(samples, (cx, cy), n_bins=max(8, n), min_waypoints=min_waypoints)
+        meta["radius"] = radius
+        meta["height"] = height
+        meta["start_angle"] = start_angle
+        meta["n_samples"] = len(samples)
+        meta["fallback"] = "sample_bins"
+        return meta
+
+    waypoints = []
+    for k in range(run):
+        pt = slot_pts[(start + k) % len(slot_pts)]
+        if pt is not None:
+            waypoints.append(pt)
+    coverage_deg = 360.0 * float(len(waypoints)) / float(len(ideal))
+    full_orbit = len(waypoints) >= len(ideal) and all(flags)
+    return {
+        "waypoints": waypoints,
+        "n_bins": len(ideal),
+        "used_bins": len(waypoints),
+        "coverage_deg": round(coverage_deg, 2),
+        "full_orbit": bool(full_orbit),
+        "fallback": "full_orbit" if full_orbit else "longest_safe_arc",
+        "center_xy": [cx, cy],
+        "radius": radius,
+        "height": height,
+        "start_angle": start_angle,
+        "n_samples": len(samples),
+    }
+
+
+def allocate_segment_frames(
+    segment_lengths: Sequence[float],
+    *,
+    n_frames: int,
+) -> list[int]:
+    """Allocate positive integer frames proportional to segment lengths."""
+    n = max(1, int(n_frames))
+    lengths = [max(0.0, float(x)) for x in segment_lengths]
+    if not lengths:
+        return []
+    total = sum(lengths)
+    if total <= 1e-8:
+        base = n // len(lengths)
+        alloc = [max(1, base) for _ in lengths]
+    else:
+        raw = [n * (L / total) for L in lengths]
+        alloc = [max(1, int(math.floor(x))) for x in raw]
+    # Fix sum by distributing remainder to largest fractional parts.
+    while sum(alloc) > n and any(a > 1 for a in alloc):
+        i = max(range(len(alloc)), key=lambda j: alloc[j])
+        alloc[i] -= 1
+    rem = n - sum(alloc)
+    fracs = sorted(
+        range(len(lengths)),
+        key=lambda j: (lengths[j] / total if total > 1e-8 else 0.0) - math.floor(
+            (n * (lengths[j] / total)) if total > 1e-8 else 0.0
+        ),
+        reverse=True,
+    )
+    k = 0
+    while rem > 0 and fracs:
+        alloc[fracs[k % len(fracs)]] += 1
+        rem -= 1
+        k += 1
+    return alloc
+
+
+def look_target_for_progress(
+    segments: Sequence[dict[str, Any]],
+    path_progress_m: float,
+) -> tuple[float, float, float]:
+    """Pick a look-at target for a distance along the annotated goal polyline."""
+    if not segments:
+        return (0.0, 0.0, 1.4)
+    d = max(0.0, float(path_progress_m))
+    for seg in segments:
+        lo = float(seg.get("path_start_m") or 0.0)
+        hi = float(seg.get("path_end_m") or lo)
+        if d <= hi + 1e-6:
+            if seg.get("kind") == "orbit":
+                c = seg.get("look_at") or seg.get("center_xy") or [0.0, 0.0, 1.4]
+                if len(c) == 2:
+                    return (float(c[0]), float(c[1]), 1.35)
+                return (float(c[0]), float(c[1]), float(c[2]))
+            # Transit: look toward segment end / next doorway.
+            t = seg.get("look_at") or seg.get("end_xyz") or [0.0, 0.0, 1.4]
+            return (float(t[0]), float(t[1]), float(t[2]) if len(t) > 2 else 1.4)
+    last = segments[-1]
+    t = last.get("look_at") or last.get("center_xy") or [0.0, 0.0, 1.4]
+    if len(t) == 2:
+        return (float(t[0]), float(t[1]), 1.35)
+    return (float(t[0]), float(t[1]), float(t[2]))
+
+
 def camera_hfov_rad(*, focal_mm: float = 8.0, sensor_width_mm: float = 36.0) -> float:
     return 2.0 * math.atan((0.5 * float(sensor_width_mm)) / max(1e-6, float(focal_mm)))
 

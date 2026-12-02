@@ -39,7 +39,7 @@ RENDER_GPU = "A10"
 RENDER_SHARDS = 8
 RENDER_TIMEOUT_SEC = 60 * 180
 MIXAMO_REMOTE = f"{REMOTE_LBMCA}/models/mixamo/realistic"
-PIPELINE_VERSION = "room-orbit-v1"
+PIPELINE_VERSION = "room-orbit-v2-calm"
 
 app = modal.App("lbmca-synth-infinigen-house-tour")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=False)
@@ -147,14 +147,13 @@ def build_house_tour(
     frames: int = 48,
     resolution: tuple[int, int] = (640, 360),
     trajectory_seed: int | None = None,
-    cam_speed_lo: float = 0.30,
-    cam_speed_hi: float = 0.45,
+    cam_speed_lo: float = 0.0,
+    cam_speed_hi: float = 0.0,
 ) -> dict:
-    """CPU-only: plan RRT tour + save .blend (no Cycles). Retries are caller's job.
+    """CPU-only: plan calm one-orbit-per-room tour + save .blend (no Cycles).
 
-    ``cam_speed_lo/hi`` override official RRT ``speed_mps_range`` so raising
-    ``frames`` densifies the *same* path length instead of lengthening the tour.
-    Default ~0.30–0.45 m/s (vs upstream 0.67–1.0).
+    When ``cam_speed_lo/hi`` are <=0, speed is matched to path length so a fixed
+    30s clip (720@24) covers the tour. Positive values keep an explicit override.
     """
     import os
 
@@ -169,8 +168,10 @@ def build_house_tour(
     if not script.is_file():
         raise RuntimeError(f"missing official example script: {script}")
 
-    speed_lo = max(0.05, float(cam_speed_lo))
-    speed_hi = max(speed_lo + 0.01, float(cam_speed_hi))
+    # <=0 means auto-match to path length / duration later in the wrap.
+    speed_lo = float(cam_speed_lo)
+    speed_hi = float(cam_speed_hi)
+    duration_sec = float(max(1, int(frames))) / 24.0
 
     # Wrapper: official connected tour, random 4–6 rooms + dump doorways.json.
     wrap = out / "_build_wrap.py"
@@ -178,17 +179,20 @@ def build_house_tour(
     wrap.write_text(
         "\n".join(
             [
-                "import importlib.util, json, sys",
+                "import importlib.util, json, sys, random as _py_random",
                 "from pathlib import Path",
+                "from functools import partial as _partial",
+                "import numpy as _np",
                 f"path = Path({str(script)!r})",
                 f"doorways_path = Path({str(doorways_json)!r})",
                 f"SPEED_LO = {speed_lo!r}",
                 f"SPEED_HI = {speed_hi!r}",
+                f"DURATION_SEC = {duration_sec!r}",
+                f"N_FRAMES = {int(frames)!r}",
                 "spec = importlib.util.spec_from_file_location('official_house_tour', path)",
                 "mod = importlib.util.module_from_spec(spec)",
                 "spec.loader.exec_module(mod)",
                 "def _rooms_4_6(rng, rooms, count_range=(4, 6)):",
-                "    # Random connected subset of 4–6 rooms (clamped to house size).",
                 "    from infinigen2.util.errors import RejectedScene",
                 "    room_count = len(rooms)",
                 "    lo = min(int(count_range[0]), int(count_range[1]))",
@@ -213,7 +217,7 @@ def build_house_tour(
                 "            break",
                 "    if chosen is None:",
                 "        raise RejectedScene('Could not select a connected room path')",
-                "    print(f'[build-wrap] touring {len(chosen)}/{room_count} rooms (room-orbit 4-6)', flush=True)",
+                "    print(f'[build-wrap] touring {len(chosen)}/{room_count} rooms (calm one-orbit)', flush=True)",
                 "    try:",
                 "        import sys as _sys",
                 f"        _sys.path.insert(0, {REMOTE_LBMCA!r})",
@@ -231,12 +235,18 @@ def build_house_tour(
                 "        print(f'[build-wrap] doorway dump failed: {e}', flush=True)",
                 "    return chosen",
                 "mod._connected_rooms_rand = _rooms_4_6",
-                "# Official _tour_goals pads until distance=speed*frames/fps — that",
-                "# revisits rooms. Replace with one sequential pass that orbits each room",
-                "# before the doorway handoff (longest safe arc when a full 360 is blocked).",
-                "from functools import partial as _partial",
-                "import numpy as _np",
-                "def _single_pass_goals(rng, colliders, rooms, height_range, camera_clearance, distance, extra_point_prob=0.4):",
+                "import sys as _sys",
+                f"_sys.path.insert(0, {REMOTE_LBMCA!r})",
+                "from lbmca.synth.house_tour_doorways import room_records_from_rooms",
+                "from lbmca.synth.house_tour_layout import (",
+                "    ordered_orbit_room_ids,",
+                "    path_length_xyz,",
+                "    select_clearance_orbit_ring,",
+                "    speed_for_duration,",
+                "    tree_path,",
+                ")",
+                "_GOAL_STATE = {'goals': None, 'length': 0.0, 'segments': [], 'orbits': [], 'speed': None}",
+                "def _build_calm_goals(rng, colliders, rooms, height_range, camera_clearance):",
                 "    room_point = _partial(",
                 "        mod._random_point_in_room,",
                 "        rng,",
@@ -247,95 +257,155 @@ def build_house_tour(
                 "    by_id = {int(room.room_index): room for room in rooms}",
                 "    selected_ids = set(by_id)",
                 "    adjacency = {rid: sorted(set(by_id[rid].neighbors.values()) & selected_ids) for rid in selected_ids}",
-                "    walk, seen = [], set()",
-                "    def _walk(rid, parent=None):",
-                "        seen.add(rid)",
-                "        walk.append(rid)",
-                "        for nxt in adjacency[rid]:",
-                "            if nxt in seen:",
-                "                continue",
-                "            _walk(nxt, rid)",
-                "            walk.append(rid)",
-                "    _walk(int(rooms[0].room_index))",
-                "    last_new, discovered = 0, set()",
-                "    for j, rid in enumerate(walk):",
-                "        if rid not in discovered:",
-                "            discovered.add(rid)",
-                "            last_new = j",
-                "    route = [by_id[rid] for rid in walk[:last_new + 1]]",
-                "    import sys as _sys",
-                f"    _sys.path.insert(0, {REMOTE_LBMCA!r})",
-                "    from lbmca.synth.house_tour_doorways import room_records_from_rooms",
-                "    from lbmca.synth.house_tour_layout import gather_orbit_from_room_point",
-                "    room_meta = {int(r['id']): r for r in room_records_from_rooms(route)}",
+                "    start = int(rooms[0].room_index)",
+                "    # numpy Generator -> stdlib Random for shuffle helpers",
+                "    seed_i = int(rng.integers(0, 2**31 - 1)) if hasattr(rng, 'integers') else 0",
+                "    py_rng = _py_random.Random(seed_i)",
+                "    orbit_ids, parent = ordered_orbit_room_ids(adjacency, start, rng=py_rng)",
+                "    room_meta = {int(r['id']): r for r in room_records_from_rooms([by_id[i] for i in orbit_ids])}",
                 "    goals = []",
+                "    segments = []",
                 "    orbit_meta = []",
-                "    for i, room in enumerate(route):",
-                "        rid = int(room.room_index)",
+                "    path_m = 0.0",
+                "    def _append_goal(pt, *, kind, room_id=None, look_at=None, extra=None):",
+                "        nonlocal path_m",
+                "        xyz = [float(pt[0]), float(pt[1]), float(pt[2])]",
+                "        start_m = path_m",
+                "        if goals:",
+                "            path_m += float(_np.linalg.norm(_np.asarray(xyz) - _np.asarray(goals[-1])))",
+                "        goals.append(xyz)",
+                "        seg = {",
+                "            'kind': kind,",
+                "            'room_id': room_id,",
+                "            'goal_index': len(goals) - 1,",
+                "            'path_start_m': start_m,",
+                "            'path_end_m': path_m,",
+                "            'end_xyz': xyz,",
+                "            'look_at': look_at,",
+                "        }",
+                "        if extra:",
+                "            seg.update(extra)",
+                "        segments.append(seg)",
+                "    for visit_i, rid in enumerate(orbit_ids):",
+                "        room = by_id[rid]",
                 "        rec = room_meta.get(rid) or {}",
                 "        cx, cy = float(rec.get('center', [0.0, 0.0, 0.0])[0]), float(rec.get('center', [0.0, 0.0, 0.0])[1])",
-                "        orbit = gather_orbit_from_room_point(",
+                "        bounds = rec.get('bounds_xy') or [[cx - 1.0, cy - 1.0], [cx + 1.0, cy + 1.0]]",
+                "        entry_xy = None",
+                "        if visit_i > 0 and goals:",
+                "            entry_xy = goals[-1][:2]",
+                "        orbit = select_clearance_orbit_ring(",
                 "            room_point,",
                 "            room,",
                 "            center_xy=(cx, cy),",
-                "            n_samples=72,",
-                "            n_bins=16,",
-                "            min_waypoints=4,",
+                "            bounds_xy=bounds,",
+                "            entry_xy=entry_xy,",
+                "            n=10,",
+                "            n_samples=96,",
+                "            min_waypoints=5,",
                 "        )",
                 "        wps = orbit.get('waypoints') or []",
                 "        if len(wps) < 2:",
-                "            wps = [room_point(room)]",
-                "            if rng.random() < float(extra_point_prob):",
-                "                wps.append(room_point(room))",
+                "            wps = [room_point(room), room_point(room)]",
                 "            orbit = dict(orbit)",
                 "            orbit['fallback'] = 'room_point_fallback'",
                 "            orbit['waypoints'] = [[float(p[0]), float(p[1]), float(p[2])] for p in wps]",
                 "            orbit['coverage_deg'] = 0.0",
                 "            orbit['full_orbit'] = False",
-                "        goals.extend(wps)",
+                "            orbit['center_xy'] = [cx, cy]",
+                "        look = [cx, cy, 1.35]",
+                "        goal_start = len(goals)",
+                "        for wp in wps:",
+                "            _append_goal(wp, kind='orbit', room_id=rid, look_at=look)",
                 "        orbit_meta.append(",
                 "            {",
                 "                'room_id': rid,",
-                "                'visit_index': i,",
+                "                'visit_index': visit_i,",
                 "                'coverage_deg': orbit.get('coverage_deg'),",
                 "                'full_orbit': orbit.get('full_orbit'),",
                 "                'fallback': orbit.get('fallback'),",
-                "                'n_waypoints': len(orbit.get('waypoints') or []),",
+                "                'n_waypoints': len(wps),",
                 "                'n_samples': orbit.get('n_samples'),",
-                "                'center_xy': orbit.get('center_xy'),",
+                "                'center_xy': orbit.get('center_xy') or [cx, cy],",
+                "                'radius': orbit.get('radius'),",
+                "                'goal_start': goal_start,",
+                "                'goal_end': len(goals) - 1,",
+                "                'path_start_m': segments[goal_start]['path_start_m'] if goal_start < len(segments) else path_m,",
+                "                'path_end_m': path_m,",
                 "            }",
                 "        )",
                 "        print(",
-                "            f'[build-wrap] room {rid} orbit coverage={orbit.get(\"coverage_deg\")}deg '",
-                "            f'waypoints={len(orbit.get(\"waypoints\") or [])} fallback={orbit.get(\"fallback\")}',",
+                "            f'[build-wrap] orbit room {rid} coverage={orbit.get(\"coverage_deg\")}deg '",
+                "            f'waypoints={len(wps)} fallback={orbit.get(\"fallback\")}',",
                 "            flush=True,",
                 "        )",
-                "        if i + 1 < len(route):",
-                "            goals.append(mod._doorway_point(room, route[i + 1], height_range))",
+                "        if visit_i + 1 >= len(orbit_ids):",
+                "            continue",
+                "        nxt = int(orbit_ids[visit_i + 1])",
+                "        hop = tree_path(parent, rid, nxt)",
+                "        # Transit-only doorway hops; never re-orbit connectors.",
+                "        for a, b in zip(hop, hop[1:]):",
+                "            door = mod._doorway_point(by_id[a], by_id[b], height_range)",
+                "            _append_goal(",
+                "                door,",
+                "                kind='transit',",
+                "                room_id=None,",
+                "                look_at=[float(door[0]), float(door[1]), float(door[2])],",
+                "                extra={'from_room': int(a), 'to_room': int(b)},",
+                "            )",
+                "    glen = path_length_xyz(goals)",
+                "    speed = speed_for_duration(glen, duration_sec=float(DURATION_SEC))",
+                "    if float(SPEED_LO) > 0.0 and float(SPEED_HI) > 0.0:",
+                "        speed = 0.5 * (float(SPEED_LO) + float(SPEED_HI))",
+                "    _GOAL_STATE.update({'goals': goals, 'length': glen, 'segments': segments, 'orbits': orbit_meta, 'speed': speed})",
                 "    try:",
                 "        payload = json.loads(doorways_path.read_text()) if doorways_path.is_file() else {}",
                 "        payload['orbits'] = orbit_meta",
+                "        payload['camera_segments'] = segments",
+                "        payload['path_length_m'] = glen",
+                "        payload['matched_speed_mps'] = speed",
+                "        payload['duration_sec'] = float(DURATION_SEC)",
+                "        payload['orbit_room_order'] = [int(x) for x in orbit_ids]",
                 "        doorways_path.write_text(json.dumps(payload, indent=2))",
                 "    except Exception as e:",
                 "        print(f'[build-wrap] orbit meta write failed: {e}', flush=True)",
-                "    glen = float(_np.linalg.norm(_np.diff(goals, axis=0), axis=1).sum()) if len(goals) > 1 else 0.0",
                 "    print(",
-                "        f'[build-wrap] room-orbit goals={len(goals)} path≈{glen:.1f}m '",
-                "        f'(ignored distance-budget={float(distance):.1f}m)',",
+                "        f'[build-wrap] calm goals={len(goals)} path≈{glen:.1f}m speed={speed:.3f}m/s '",
+                "        f'for {float(DURATION_SEC):.1f}s unique_orbits={len(orbit_ids)}',",
                 "        flush=True,",
                 "    )",
                 "    return goals",
+                "def _as_goal_arrays(goals):",
+                "    return [_np.asarray(g, dtype=float) for g in goals]",
+                "def _single_pass_goals(rng, colliders, rooms, height_range, camera_clearance, distance, extra_point_prob=0.4):",
+                "    if _GOAL_STATE['goals'] is None:",
+                "        goals = _build_calm_goals(rng, colliders, rooms, height_range, camera_clearance)",
+                "        _GOAL_STATE['goals'] = goals",
+                "        return _as_goal_arrays(goals)",
+                "    return _as_goal_arrays(_GOAL_STATE['goals'])",
                 "mod._tour_goals = _single_pass_goals",
                 "_cam_attempt = mod._house_tour_camera_attempt",
-                "def _slow_cam_attempt(*args, **kwargs):",
-                "    rng_speed = (float(SPEED_LO), float(SPEED_HI))",
-                "    args = list(args)",
-                "    if len(args) >= 8:",
-                "        args[7] = rng_speed",
-                "    kwargs['speed_mps_range'] = rng_speed",
-                "    print(f'[build-wrap] cam speed_mps_range={rng_speed}', flush=True)",
-                "    return _cam_attempt(*args, **kwargs)",
-                "mod._house_tour_camera_attempt = _slow_cam_attempt",
+                "def _calm_cam_attempt(rng, colliders, rooms, frame_start, frame_end, height_range, camera_clearance, speed_mps_range=(0.67, 1.0)):",
+                "    # Inf2 signature (pin 53033dd): precompute calm goals, then match speed ≈ L/duration.",
+                "    _GOAL_STATE['goals'] = None",
+                "    plan_clearance = float(camera_clearance) * float(_np.sqrt(3.0))",
+                "    try:",
+                "        _build_calm_goals(rng, colliders, rooms, height_range, plan_clearance)",
+                "    except Exception as e:",
+                "        print(f'[build-wrap] calm goal precompute failed: {e}', flush=True)",
+                "        raise",
+                "    speed = float(_GOAL_STATE.get('speed') or 0.25)",
+                "    speed = max(0.05, min(2.5, speed))",
+                "    rng_speed = (speed * 0.98, speed * 1.02)",
+                "    print(",
+                "        f'[build-wrap] cam speed_mps_range={rng_speed} path_m={_GOAL_STATE.get(\"length\")} '",
+                "        f'orbits={len(_GOAL_STATE.get(\"orbits\") or [])}',",
+                "        flush=True,",
+                "    )",
+                "    return _cam_attempt(",
+                "        rng, colliders, rooms, frame_start, frame_end, height_range, camera_clearance, rng_speed",
+                "    )",
+                "mod._house_tour_camera_attempt = _calm_cam_attempt",
                 "sys.argv = [str(path), *sys.argv[1:]]",
                 "mod.main()",
             ]
@@ -370,6 +440,60 @@ def build_house_tour(
     saved = blend.is_file() and blend.stat().st_size > 1_000_000
     ok = saved and (rc == 0 or rc == -11 or "Saved" in tail)
     rejected = ("RejectedScene" in tail or "rejected" in tail.lower()) and not saved
+
+    reorient_meta = None
+    if ok and doorways_json.is_file():
+        reorient_script = Path(REMOTE_LBMCA) / "lbmca/synth/blender_reorient_house_tour_camera.py"
+        tmp_blend = out / "scene_reorient.blend"
+        reorient_meta_path = out / "reorient_meta.json"
+        re_cmd = [
+            "python",
+            str(reorient_script),
+            "--blend",
+            str(blend),
+            "--out-blend",
+            str(tmp_blend),
+            "--layout-json",
+            str(doorways_json),
+            "--frames",
+            "1",
+            str(int(frames)),
+            "--meta-out",
+            str(reorient_meta_path),
+        ]
+        print("[house-tour-reorient] " + " ".join(re_cmd), flush=True)
+        re_rc, re_tail = _run(re_cmd, out / "reorient.log")
+        re_ok = tmp_blend.is_file() and tmp_blend.stat().st_size > 1_000_000 and (
+            re_rc == 0 or re_rc == -11 or '"ok": true' in re_tail
+        )
+        if re_ok:
+            tmp_blend.replace(blend)
+            if reorient_meta_path.is_file():
+                try:
+                    reorient_meta = json.loads(reorient_meta_path.read_text())
+                except Exception:
+                    reorient_meta = {"ok": True, "rc": re_rc}
+            else:
+                reorient_meta = {"ok": True, "rc": re_rc}
+            print("[house-tour-reorient] inward look-at applied", flush=True)
+        else:
+            reorient_meta = {"ok": False, "rc": re_rc, "log_tail": re_tail[-2000:]}
+            print(f"[house-tour-reorient] failed rc={re_rc}; keeping Inf2 camera", flush=True)
+
+    orbit_summary = None
+    if doorways_json.is_file():
+        try:
+            layout = json.loads(doorways_json.read_text())
+            orbit_summary = {
+                "orbit_room_order": layout.get("orbit_room_order"),
+                "path_length_m": layout.get("path_length_m"),
+                "matched_speed_mps": layout.get("matched_speed_mps"),
+                "n_orbits": len(layout.get("orbits") or []),
+                "n_segments": len(layout.get("camera_segments") or []),
+            }
+        except Exception:
+            orbit_summary = None
+
     meta = {
         "ok": ok,
         "rejected": rejected and not ok,
@@ -383,6 +507,10 @@ def build_house_tour(
         "elapsed_sec": round(elapsed, 2),
         "rc": rc,
         "segfault_after_save": bool(saved and rc == -11),
+        "pipeline_version": PIPELINE_VERSION,
+        "cam_speed_auto": bool(speed_lo <= 0.0 or speed_hi <= 0.0),
+        "orbit": orbit_summary,
+        "reorient": reorient_meta,
         "log_tail": tail[-4000:],
     }
     (out / "build_meta.json").write_text(json.dumps(meta, indent=2))
@@ -929,8 +1057,8 @@ def run_house_tour_pilot(
     min_cam_dist: float = 1.6,
     max_cam_dist: float = 2.8,
     reuse_existing_blend: bool = False,
-    cam_speed_lo: float = 0.30,
-    cam_speed_hi: float = 0.45,
+    cam_speed_lo: float = 0.0,
+    cam_speed_hi: float = 0.0,
     inject_only: bool = False,
     reuse_existing_mixamo: bool = False,
 ) -> dict:
@@ -1268,8 +1396,8 @@ def main(
     min_cam_dist: float = 1.6,
     max_cam_dist: float = 2.8,
     reuse_existing_blend: bool = False,
-    cam_speed_lo: float = 0.30,
-    cam_speed_hi: float = 0.45,
+    cam_speed_lo: float = 0.0,
+    cam_speed_hi: float = 0.0,
     inject_only: bool = False,
     reuse_existing_mixamo: bool = False,
     batch_count: int = 0,
