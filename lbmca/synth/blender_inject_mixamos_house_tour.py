@@ -659,56 +659,52 @@ def _find_wander_path(
             tour.append(best)
             remaining = [p for p in remaining if p != best]
             cur = best
-        # Cycle the tour until target_m.
-        if len(tour) >= 2:
-            route = [ (cx, cy) ] + tour
-            # Close loop back to first tour point when possible.
-            if _chord_clear(
-                tour[-1][0],
-                tour[-1][1],
-                tour[0][0],
-                tour[0][1],
-                float(z_hit),
-                traj=traj,
-                min_d=min_d,
-                max_d=max_d,
-                used_xy=block_xy,
-                clearance_ok=clearance_ok,
-                segment_clear=segment_clear,
-                floor_hit_ok=floor_hit_ok,
-                radius=radius,
-                min_wall_clearance_fn=min_wall_clearance_fn,
-            ):
-                route = route + [tour[0]]
-            idx = 0
-            while total < target_m and len(legs) < max(max_legs * 2, 48):
-                a = route[idx % len(route)]
-                b = route[(idx + 1) % len(route)]
-                idx += 1
-                wm = math.hypot(b[0] - a[0], b[1] - a[1])
-                if wm < 0.65:
-                    continue
-                if not _chord_clear(
-                    a[0],
-                    a[1],
-                    b[0],
-                    b[1],
-                    float(z_hit),
-                    traj=traj,
-                    min_d=min_d,
-                    max_d=max_d,
-                    used_xy=block_xy,
-                    clearance_ok=clearance_ok,
-                    segment_clear=segment_clear,
-                    floor_hit_ok=floor_hit_ok,
-                    radius=radius,
-                    min_wall_clearance_fn=min_wall_clearance_fn,
-                ):
-                    continue
-                legs.append((a[0], a[1], b[0], b[1], float(wm)))
-                total += float(wm)
-                cx, cy = float(b[0]), float(b[1])
-                prev_dir = ((b[0] - a[0]) / wm, (b[1] - a[1]) / wm)
+        # Continuous ping-pong along the tour polyline (never modulo-wrap to start).
+        if len(tour) >= 1:
+            poly = [(cx, cy)] + list(tour)
+            # Dedup consecutive duplicates.
+            clean: list[tuple[float, float]] = [poly[0]]
+            for p in poly[1:]:
+                if math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) >= 0.65:
+                    clean.append(p)
+            poly = clean
+            if len(poly) >= 2:
+                forward = True
+                while total < target_m and len(legs) < max(max_legs * 2, 48):
+                    seq = poly if forward else list(reversed(poly))
+                    added = False
+                    for i in range(len(seq) - 1):
+                        a, b = seq[i], seq[i + 1]
+                        wm = math.hypot(b[0] - a[0], b[1] - a[1])
+                        if wm < 0.65:
+                            continue
+                        if not _chord_clear(
+                            a[0],
+                            a[1],
+                            b[0],
+                            b[1],
+                            float(z_hit),
+                            traj=traj,
+                            min_d=min_d,
+                            max_d=max_d,
+                            used_xy=block_xy,
+                            clearance_ok=clearance_ok,
+                            segment_clear=segment_clear,
+                            floor_hit_ok=floor_hit_ok,
+                            radius=radius,
+                            min_wall_clearance_fn=min_wall_clearance_fn,
+                        ):
+                            continue
+                        legs.append((a[0], a[1], b[0], b[1], float(wm)))
+                        total += float(wm)
+                        cx, cy = float(b[0]), float(b[1])
+                        prev_dir = ((b[0] - a[0]) / wm, (b[1] - a[1]) / wm)
+                        added = True
+                        if total >= target_m:
+                            break
+                    if not added:
+                        break
+                    forward = not forward
 
     for _ in range(max(4, int(max_legs))):
         if total >= target_m:
@@ -752,18 +748,22 @@ def _find_wander_path(
         total += float(wm)
         cx, cy = float(tx), float(ty)
 
-    # Only reverse a validated leg when the reverse direction still has open headroom.
+    # Continuous ping-pong of already-accepted legs (no teleport between segments).
     if legs and total >= 1.2 and total < target_m:
         base_legs = list(legs)
         reverse_phase = True
         while total < target_m and len(legs) < max(max_legs * 2, 48):
             added = False
             seq = list(reversed(base_legs)) if reverse_phase else list(base_legs)
+            cur_x, cur_y = float(legs[-1][2]), float(legs[-1][3])
             for ax, ay, bx, by, wm in seq:
                 if reverse_phase:
                     start, end = (bx, by), (ax, ay)
                 else:
                     start, end = (ax, ay), (bx, by)
+                # Require continuity with the current path endpoint.
+                if math.hypot(start[0] - cur_x, start[1] - cur_y) > 0.05:
+                    continue
                 if not _forward_headroom_ok(
                     end[0],
                     end[1],
@@ -782,6 +782,7 @@ def _find_wander_path(
                         continue
                 legs.append((start[0], start[1], end[0], end[1], float(wm)))
                 total += float(wm)
+                cur_x, cur_y = float(end[0]), float(end[1])
                 added = True
                 if total >= target_m:
                     break
@@ -794,6 +795,16 @@ def _find_wander_path(
     if not legs or total < min_accept:
         return None
     return legs, total
+
+
+def legs_are_continuous(legs, *, tol: float = 1e-3) -> bool:
+    """True if each leg starts where the previous leg ended (no teleports)."""
+    if not legs:
+        return True
+    for a, b in zip(legs, legs[1:]):
+        if math.hypot(float(b[0]) - float(a[2]), float(b[1]) - float(a[3])) > float(tol):
+            return False
+    return True
 
 
 def _bake_wander_track(
