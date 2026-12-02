@@ -279,6 +279,32 @@ def ordered_orbit_room_ids(
     return preorder, parent
 
 
+def largest_connected_room_ids(
+    adjacency: dict[int, Sequence[int]],
+) -> list[int]:
+    """Return room ids in the largest connected component of adjacency."""
+    remaining = {int(k) for k in adjacency}
+    best: list[int] = []
+    while remaining:
+        start = remaining.pop()
+        stack = [start]
+        comp: list[int] = []
+        seen = {start}
+        while stack:
+            rid = stack.pop()
+            comp.append(rid)
+            for nxt in adjacency.get(rid, ()):
+                n = int(nxt)
+                if n in seen or n not in adjacency:
+                    continue
+                seen.add(n)
+                remaining.discard(n)
+                stack.append(n)
+        if len(comp) > len(best):
+            best = comp
+    return best
+
+
 def inset_orbit_radius(bounds_xy: Sequence[Sequence[float]], *, margin: float = 0.55) -> float:
     (x0, y0), (x1, y1) = bounds_xy[0], bounds_xy[1]
     half_w = 0.5 * abs(float(x1) - float(x0))
@@ -436,6 +462,14 @@ def allocate_segment_frames(
     return alloc
 
 
+def _as_look_xyz(raw: Sequence[float] | None, *, default_z: float = 1.35) -> tuple[float, float, float]:
+    if raw is None:
+        return (0.0, 0.0, float(default_z))
+    if len(raw) == 2:
+        return (float(raw[0]), float(raw[1]), float(default_z))
+    return (float(raw[0]), float(raw[1]), float(raw[2]) if len(raw) > 2 else float(default_z))
+
+
 def look_target_for_progress(
     segments: Sequence[dict[str, Any]],
     path_progress_m: float,
@@ -449,18 +483,163 @@ def look_target_for_progress(
         hi = float(seg.get("path_end_m") or lo)
         if d <= hi + 1e-6:
             if seg.get("kind") == "orbit":
-                c = seg.get("look_at") or seg.get("center_xy") or [0.0, 0.0, 1.4]
-                if len(c) == 2:
-                    return (float(c[0]), float(c[1]), 1.35)
-                return (float(c[0]), float(c[1]), float(c[2]))
-            # Transit: look toward segment end / next doorway.
-            t = seg.get("look_at") or seg.get("end_xyz") or [0.0, 0.0, 1.4]
-            return (float(t[0]), float(t[1]), float(t[2]) if len(t) > 2 else 1.4)
+                return _as_look_xyz(seg.get("look_at") or seg.get("center_xy"))
+            return _as_look_xyz(seg.get("look_at") or seg.get("end_xyz"), default_z=1.4)
     last = segments[-1]
-    t = last.get("look_at") or last.get("center_xy") or [0.0, 0.0, 1.4]
-    if len(t) == 2:
-        return (float(t[0]), float(t[1]), 1.35)
-    return (float(t[0]), float(t[1]), float(t[2]))
+    return _as_look_xyz(last.get("look_at") or last.get("center_xy") or last.get("end_xyz"))
+
+
+def _lerp3(
+    a: Sequence[float],
+    b: Sequence[float],
+    t: float,
+) -> tuple[float, float, float]:
+    u = max(0.0, min(1.0, float(t)))
+    return (
+        float(a[0]) + (float(b[0]) - float(a[0])) * u,
+        float(a[1]) + (float(b[1]) - float(a[1])) * u,
+        float(a[2]) + (float(b[2]) - float(a[2])) * u,
+    )
+
+
+def smoothed_look_targets(
+    segments: Sequence[dict[str, Any]],
+    path_samples_m: Sequence[float],
+    *,
+    blend_m: float = 1.0,
+) -> list[tuple[float, float, float]]:
+    """Look-at XYZ for each path sample, lerped across segment boundaries.
+
+    Hard switches at orbit↔transit boundaries cause camera snaps; blend over
+    ``blend_m`` meters of path so orientation changes continuously.
+    """
+    samples = [max(0.0, float(x)) for x in path_samples_m]
+    if not samples:
+        return []
+    if not segments:
+        return [(0.0, 0.0, 1.4) for _ in samples]
+
+    # Canonical look per segment (constant within the segment before blending).
+    seg_looks: list[tuple[float, float, float]] = []
+    seg_bounds: list[tuple[float, float]] = []
+    for seg in segments:
+        lo = float(seg.get("path_start_m") or 0.0)
+        hi = float(seg.get("path_end_m") or lo)
+        seg_bounds.append((lo, hi))
+        if seg.get("kind") == "orbit":
+            seg_looks.append(_as_look_xyz(seg.get("look_at") or seg.get("center_xy")))
+        else:
+            seg_looks.append(_as_look_xyz(seg.get("look_at") or seg.get("end_xyz"), default_z=1.4))
+
+    blend = max(1e-3, float(blend_m))
+    # Boundary blend centers: end of segment i / start of i+1.
+    boundaries: list[tuple[float, tuple[float, float, float], tuple[float, float, float]]] = []
+    for i in range(len(seg_looks) - 1):
+        # Prefer shared path meter at junction.
+        b = 0.5 * (seg_bounds[i][1] + seg_bounds[i + 1][0])
+        boundaries.append((b, seg_looks[i], seg_looks[i + 1]))
+
+    out: list[tuple[float, float, float]] = []
+    for d in samples:
+        # Base look from containing segment.
+        base = look_target_for_progress(segments, d)
+        # Soften across nearest boundary if within blend window.
+        for b, a_look, b_look in boundaries:
+            half = 0.5 * blend
+            if abs(d - b) <= half:
+                # Map [b-half, b+half] → [0, 1] with smoothstep.
+                t = (d - (b - half)) / blend
+                t = t * t * (3.0 - 2.0 * t)
+                base = _lerp3(a_look, b_look, t)
+                break
+        out.append(base)
+    return out
+
+
+def chaikin_smooth_polyline(
+    points: Sequence[Sequence[float]],
+    *,
+    iterations: int = 1,
+    max_displace_m: float = 0.08,
+) -> list[list[float]]:
+    """Corner-cutting smooth with per-vertex displacement clamp vs original path."""
+    if len(points) < 3 or iterations <= 0:
+        return [[float(p[0]), float(p[1]), float(p[2])] for p in points]
+
+    cur = [[float(p[0]), float(p[1]), float(p[2])] for p in points]
+    for _ in range(max(1, int(iterations))):
+        nxt: list[list[float]] = [cur[0][:]]
+        for i in range(len(cur) - 1):
+            ax, ay, az = cur[i]
+            bx, by, bz = cur[i + 1]
+            q = [0.75 * ax + 0.25 * bx, 0.75 * ay + 0.25 * by, 0.75 * az + 0.25 * bz]
+            r = [0.25 * ax + 0.75 * bx, 0.25 * ay + 0.75 * by, 0.25 * az + 0.75 * bz]
+            nxt.extend([q, r])
+        nxt.append(cur[-1][:])
+        cur = nxt
+
+    # Resample back to original count, then clamp displacement to original polyline.
+    n = len(points)
+    if len(cur) < 2:
+        return [[float(p[0]), float(p[1]), float(p[2])] for p in points]
+    # Arc-length resample of smoothed curve to n samples.
+    cum = [0.0]
+    for i in range(1, len(cur)):
+        dx = cur[i][0] - cur[i - 1][0]
+        dy = cur[i][1] - cur[i - 1][1]
+        dz = cur[i][2] - cur[i - 1][2]
+        cum.append(cum[-1] + math.sqrt(dx * dx + dy * dy + dz * dz))
+    total = cum[-1]
+    resampled: list[list[float]] = []
+    if total <= 1e-9:
+        resampled = [[float(p[0]), float(p[1]), float(p[2])] for p in points]
+    else:
+        for k in range(n):
+            target = total * (k / max(1, n - 1))
+            j = 1
+            while j < len(cum) and cum[j] < target:
+                j += 1
+            j = min(j, len(cur) - 1)
+            lo = cum[j - 1]
+            hi = cum[j]
+            t = 0.0 if hi <= lo + 1e-12 else (target - lo) / (hi - lo)
+            resampled.append(list(_lerp3(cur[j - 1], cur[j], t)))
+
+    # Clamp each sample toward original to keep clearance.
+    max_d = max(0.0, float(max_displace_m))
+    out: list[list[float]] = []
+    for i, p in enumerate(resampled):
+        ox, oy, oz = float(points[i][0]), float(points[i][1]), float(points[i][2])
+        dx, dy, dz = p[0] - ox, p[1] - oy, p[2] - oz
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > max_d and dist > 1e-12:
+            s = max_d / dist
+            out.append([ox + dx * s, oy + dy * s, oz + dz * s])
+        else:
+            out.append([p[0], p[1], p[2]])
+    return out
+
+
+def look_direction_delta_deg(
+    eye_a: Sequence[float],
+    look_a: Sequence[float],
+    eye_b: Sequence[float],
+    look_b: Sequence[float],
+) -> float:
+    """Angle in degrees between two look directions."""
+    def _dir(eye, look):
+        dx = float(look[0]) - float(eye[0])
+        dy = float(look[1]) - float(eye[1])
+        dz = float(look[2]) - float(eye[2])
+        n = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if n < 1e-12:
+            return (1.0, 0.0, 0.0)
+        return (dx / n, dy / n, dz / n)
+
+    a = _dir(eye_a, look_a)
+    b = _dir(eye_b, look_b)
+    dot = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+    return float(math.degrees(math.acos(dot)))
 
 
 def camera_hfov_rad(*, focal_mm: float = 8.0, sensor_width_mm: float = 36.0) -> float:

@@ -1096,18 +1096,15 @@ def main():
         yaw_cands = [face_yaw + k * (math.pi / 4.0) for k in range(8)]
         rng.shuffle(yaw_cands)
         yaw_cands = [face_yaw] + yaw_cands
-        walk_prefs = sorted(
-            loco_pool,
-            key=lambda p: (
-                0 if p.stem.lower() in {"walking", "ybot_walking"} else 1
-            ),
-        )
+        # Fresh shuffle each actor so loco picks vary across runs/seeds.
+        walk_prefs = list(loco_pool)
+        rng.shuffle(walk_prefs)
         walk_speed = max(0.35, float(args.walk_speed_mps))
         want_walker = (
             bool(args.enable_walks)
             and bool(walk_prefs)
             and float(open_m) >= 0.50
-            and (len(placed) == 0 or rng.random() < 0.45)
+            and (len(placed) == 0 or rng.random() < 0.55)
         )
 
         role = None  # "walker" | "emoter"

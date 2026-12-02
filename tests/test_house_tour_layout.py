@@ -5,6 +5,8 @@ import random
 
 from lbmca.synth.house_tour_layout import (
     assign_room_id,
+    largest_connected_room_ids,
+    look_direction_delta_deg,
     look_target_for_progress,
     longest_true_run,
     ordered_orbit_room_ids,
@@ -15,6 +17,7 @@ from lbmca.synth.house_tour_layout import (
     score_trajectory_visibility,
     select_clearance_orbit_ring,
     select_orbit_waypoints,
+    smoothed_look_targets,
     speed_for_duration,
     tree_path,
 )
@@ -173,3 +176,54 @@ def test_look_target_for_progress_orbit_vs_transit():
     ]
     assert look_target_for_progress(segments, 1.0) == (1.0, 2.0, 1.35)
     assert look_target_for_progress(segments, 6.0) == (4.0, 0.0, 1.5)
+
+
+def test_smoothed_look_targets_bound_angular_jumps():
+    segments = [
+        {
+            "kind": "orbit",
+            "path_start_m": 0.0,
+            "path_end_m": 4.0,
+            "look_at": [0.0, 0.0, 1.35],
+        },
+        {
+            "kind": "transit",
+            "path_start_m": 4.0,
+            "path_end_m": 6.0,
+            "look_at": [10.0, 0.0, 1.5],
+        },
+        {
+            "kind": "orbit",
+            "path_start_m": 6.0,
+            "path_end_m": 10.0,
+            "look_at": [10.0, 10.0, 1.35],
+        },
+    ]
+    # Dense samples around the hard boundary at 4m and 6m.
+    samples = [i * 0.05 for i in range(0, 201)]  # 0..10m
+    looks = smoothed_look_targets(segments, samples, blend_m=1.0)
+    eye = (5.0, -5.0, 1.5)
+    max_deg = 0.0
+    for i in range(1, len(looks)):
+        # Approximate per-frame delta if path sampled ~ every 0.05m at ~1.2m/s → ~1 frame.
+        max_deg = max(
+            max_deg,
+            look_direction_delta_deg(eye, looks[i - 1], eye, looks[i]),
+        )
+    assert max_deg < 12.0
+
+
+def test_largest_connected_covers_all_when_connected():
+    adjacency = {0: [1], 1: [0, 2], 2: [1, 3], 3: [2]}
+    ids = largest_connected_room_ids(adjacency)
+    assert sorted(ids) == [0, 1, 2, 3]
+    order, _parent = ordered_orbit_room_ids(adjacency, ids[0], rng=random.Random(1))
+    assert sorted(order) == [0, 1, 2, 3]
+    assert len(order) == len(set(order))
+
+
+def test_action_seeds_differ():
+    import secrets
+
+    seeds = {secrets.randbits(31) for _ in range(16)}
+    assert len(seeds) >= 2

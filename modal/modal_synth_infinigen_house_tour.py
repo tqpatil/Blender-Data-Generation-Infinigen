@@ -39,7 +39,7 @@ RENDER_GPU = "A10"
 RENDER_SHARDS = 8
 RENDER_TIMEOUT_SEC = 60 * 180
 MIXAMO_REMOTE = f"{REMOTE_LBMCA}/models/mixamo/realistic"
-PIPELINE_VERSION = "room-orbit-v2-calm"
+PIPELINE_VERSION = "room-orbit-v3-smooth"
 
 app = modal.App("lbmca-synth-infinigen-house-tour")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=False)
@@ -192,32 +192,54 @@ def build_house_tour(
                 "spec = importlib.util.spec_from_file_location('official_house_tour', path)",
                 "mod = importlib.util.module_from_spec(spec)",
                 "spec.loader.exec_module(mod)",
-                "def _rooms_4_6(rng, rooms, count_range=(4, 6)):",
+                "def _rooms_all_connected(rng, rooms, count_range=(4, 6)):",
                 "    from infinigen2.util.errors import RejectedScene",
                 "    room_count = len(rooms)",
-                "    lo = min(int(count_range[0]), int(count_range[1]))",
-                "    hi = max(int(count_range[0]), int(count_range[1]))",
-                "    lo, hi = max(2, lo), max(2, hi)",
-                "    hi = min(hi, room_count)",
-                "    lo = min(lo, hi)",
-                "    target = int(rng.integers(lo, hi + 1)) if hi >= lo else room_count",
-                "    if target < 2:",
+                "    if room_count < 2:",
                 "        raise RejectedScene('House does not contain the requested number of rooms')",
-                "    adjacency = {room.room_index: set(room.neighbors.values()) for room in rooms}",
-                "    chosen = None",
-                "    for _ in range(room_count * 12):",
-                "        selected = [int(rng.integers(0, room_count))]",
-                "        while len(selected) < target:",
-                "            frontier = sorted(set().union(*[adjacency[i] for i in selected]) - set(selected))",
-                "            if not frontier:",
-                "                break",
-                "            selected.append(frontier[int(rng.integers(0, len(frontier)))])",
-                "        if len(selected) == target:",
-                "            chosen = tuple(rooms[i] for i in selected)",
-                "            break",
-                "    if chosen is None:",
-                "        raise RejectedScene('Could not select a connected room path')",
-                "    print(f'[build-wrap] touring {len(chosen)}/{room_count} rooms (calm one-orbit)', flush=True)",
+                "    by_idx = {int(room.room_index): room for room in rooms}",
+                "    adjacency = {int(room.room_index): set(int(n) for n in room.neighbors.values()) for room in rooms}",
+                "    # Cover the largest connected component (usually the whole house).",
+                "    best = []",
+                "    remaining = set(adjacency)",
+                "    while remaining:",
+                "        start = remaining.pop()",
+                "        stack = [start]",
+                "        comp = []",
+                "        seen = {start}",
+                "        while stack:",
+                "            rid = stack.pop()",
+                "            comp.append(rid)",
+                "            for nxt in adjacency.get(rid, ()):",
+                "                if nxt in seen or nxt not in adjacency:",
+                "                    continue",
+                "                seen.add(nxt)",
+                "                remaining.discard(nxt)",
+                "                stack.append(nxt)",
+                "        if len(comp) > len(best):",
+                "            best = comp",
+                "    if len(best) < 2:",
+                "        raise RejectedScene('Could not select a connected room covering')",
+                "    # Randomize start by rotating order from a random seed room in the component.",
+                "    start_i = int(rng.integers(0, len(best)))",
+                "    start_id = best[start_i]",
+                "    # BFS order from random start for Inf2 room tuple stability.",
+                "    ordered = []",
+                "    q = [start_id]",
+                "    seen = {start_id}",
+                "    while q:",
+                "        rid = q.pop(0)",
+                "        ordered.append(rid)",
+                "        nbrs = sorted(adjacency.get(rid, ()))",
+                "        if nbrs and hasattr(rng, 'permutation'):",
+                "            nbrs = [int(x) for x in rng.permutation(nbrs)]",
+                "        for nxt in nbrs:",
+                "            if nxt in seen or nxt not in by_idx:",
+                "                continue",
+                "            seen.add(nxt)",
+                "            q.append(nxt)",
+                "    chosen = tuple(by_idx[i] for i in ordered if i in by_idx)",
+                "    print(f'[build-wrap] touring {len(chosen)}/{room_count} rooms (full-house one-orbit)', flush=True)",
                 "    try:",
                 "        import sys as _sys",
                 f"        _sys.path.insert(0, {REMOTE_LBMCA!r})",
@@ -234,7 +256,7 @@ def build_house_tour(
                 "    except Exception as e:",
                 "        print(f'[build-wrap] doorway dump failed: {e}', flush=True)",
                 "    return chosen",
-                "mod._connected_rooms_rand = _rooms_4_6",
+                "mod._connected_rooms_rand = _rooms_all_connected",
                 "import sys as _sys",
                 f"_sys.path.insert(0, {REMOTE_LBMCA!r})",
                 "from lbmca.synth.house_tour_doorways import room_records_from_rooms",
@@ -538,9 +560,15 @@ def inject_mixamos(
     max_per_room: int = 6,
     min_cam_dist: float = 1.6,
     max_cam_dist: float = 2.8,
+    enable_walks: bool = True,
 ) -> dict:
-    """Place Mixamos with per-room quotas and camera-frustum visibility ranking."""
+    """Place Mixamos with per-room quotas and camera-frustum visibility ranking.
+
+    When ``actor_seed`` is None, a fresh random action seed is chosen so each
+    pipeline run gets new loco/emote picks (still validated against constraints).
+    """
     import os
+    import secrets
     import sys
 
     os.environ.setdefault("OMP_NUM_THREADS", str(GEN_CPU))
@@ -556,6 +584,7 @@ def inject_mixamos(
     if not mixamo_dir.is_dir():
         raise RuntimeError(f"missing mixamo dir: {mixamo_dir}")
 
+    action_seed = int(actor_seed) if actor_seed is not None else int(secrets.randbits(31))
     script = Path(REMOTE_LBMCA) / "lbmca/synth/blender_inject_mixamos_house_tour.py"
     meta_path = out / "inject_meta.json"
     cmd = [
@@ -568,7 +597,7 @@ def inject_mixamos(
         "--mixamo-dir",
         str(mixamo_dir),
         "--seed",
-        str(int(actor_seed if actor_seed is not None else seed)),
+        str(action_seed),
         "--frames",
         "1",
         str(int(frames)),
@@ -582,18 +611,27 @@ def inject_mixamos(
         str(float(max_cam_dist)),
         "--resample-tries",
         "10",
-        "--no-enable-walks",
         "--meta-out",
         str(meta_path),
     ]
+    if enable_walks:
+        cmd.append("--enable-walks")
+    else:
+        cmd.append("--no-enable-walks")
     t0 = time.time()
-    print("[house-tour-inject] " + " ".join(cmd), flush=True)
+    print(
+        f"[house-tour-inject] action_seed={action_seed} enable_walks={enable_walks} "
+        + " ".join(cmd),
+        flush=True,
+    )
     rc, tail = _run(cmd, out / "inject.log")
     saved = dst.is_file() and dst.stat().st_size > 1_000_000
     ok = saved and (rc == 0 or rc == -11 or '"ok": true' in tail or "[done] inject" in tail)
     meta = {
         "ok": ok,
         "seed": int(seed),
+        "action_seed": int(action_seed),
+        "enable_walks": bool(enable_walks),
         "blend": str(dst) if dst.is_file() else None,
         "bytes": dst.stat().st_size if dst.is_file() else 0,
         "elapsed_sec": round(time.time() - t0, 2),
@@ -1146,11 +1184,12 @@ def run_house_tour_pilot(
                     seed=seed,
                     room_count=room_count,
                     frames=frames,
-                    actor_seed=seed,
+                    actor_seed=None,  # fresh random loco/emote picks each run
                     max_actors=max_actors,
                     max_per_room=max_per_room,
                     min_cam_dist=min_cam_dist,
                     max_cam_dist=max_cam_dist,
+                    enable_walks=True,
                 )
             if not inject_meta.get("ok"):
                 print(f"[pilot] seed={seed} inject failed — trying next", flush=True)
