@@ -326,17 +326,19 @@ def _forward_headroom_ok(
     clearance_ok,
     floor_hit_ok,
     radius: float,
-    offsets: tuple[float, ...] = (0.35, 0.70, 1.05),
+    offsets: tuple[float, ...] = (0.30, 0.55, 0.80),
 ) -> bool:
     """True if points ahead of (tx, ty) along travel stay clear and floored."""
     dn = max(math.hypot(dx, dy), 1e-6)
     ux, uy = dx / dn, dy / dn
+    # Slightly tighter body radius for look-ahead so corridors remain usable.
+    ahead_r = max(0.48, float(radius) * 0.82)
     for off in offsets:
         ix = tx + ux * float(off)
         iy = ty + uy * float(off)
         if floor_hit_ok(ix, iy, float(z_hit)) is None:
             return False
-        if not clearance_ok(ix, iy, float(z_hit), radius=radius):
+        if not clearance_ok(ix, iy, float(z_hit), radius=ahead_r):
             return False
     return True
 
@@ -376,7 +378,7 @@ def _chord_clear(
     # Endpoint must sit in open interior space, not flush against a wall.
     if min_wall_clearance_fn is not None:
         open_end = float(min_wall_clearance_fn(tx, ty, float(z_hit)))
-        if open_end < max(0.85, float(radius) + 0.15):
+        if open_end < max(0.72, float(radius) * 0.95):
             return False
     if not segment_clear(sx, sy, tx, ty, float(z_hit), margin=0.22, height=0.9):
         return False
@@ -503,7 +505,7 @@ def _find_safe_chord(
                 if min_wall_clearance_fn is not None
                 else 1.0
             )
-            if open_m < 1.0:
+            if open_m < 0.85:
                 continue
             if not _forward_headroom_ok(
                 tx,
@@ -514,7 +516,6 @@ def _find_safe_chord(
                 clearance_ok=clearance_ok,
                 floor_hit_ok=floor_hit_ok,
                 radius=radius,
-                offsets=(0.35, 0.70, 1.05),
             ):
                 continue
             cands.append((tx, ty, walk_m, open_m))
@@ -664,7 +665,7 @@ def _find_wander_path(
                     continue
                 if min_wall_clearance_fn is not None:
                     if float(min_wall_clearance_fn(end[0], end[1], float(z_hit))) < max(
-                        0.85, float(radius) + 0.15
+                        0.72, float(radius) * 0.95
                     ):
                         continue
                 legs.append((start[0], start[1], end[0], end[1], float(wm)))
@@ -676,8 +677,8 @@ def _find_wander_path(
                 break
             reverse_phase = not reverse_phase
 
-    # Accept partial open routes (>=8m or >=70% of target) and hold at an open endpoint.
-    min_accept = min(target_m, max(8.0, 0.70 * target_m))
+    # Accept partial open routes (>=6m or >=55% of target) and hold at an open endpoint.
+    min_accept = min(target_m, max(6.0, 0.55 * target_m))
     if not legs or total < min_accept:
         return None
     return legs, total
@@ -1357,10 +1358,12 @@ def main():
                     ):
                         wx, wy = float(sample["x"]), float(sample["y"])
                         if min_wall_clearance(wx, wy, float(z_hit)) < max(
-                            0.85, planning_radius + 0.15
+                            0.72, planning_radius * 0.95
                         ):
                             continue
-                        if not _clearance_ok(wx, wy, float(z_hit), radius=planning_radius):
+                        if not _clearance_ok(
+                            wx, wy, float(z_hit), radius=max(0.55, planning_radius * 0.85)
+                        ):
                             continue
                         interior_wps.append((wx, wy))
                 path = _find_wander_path(
