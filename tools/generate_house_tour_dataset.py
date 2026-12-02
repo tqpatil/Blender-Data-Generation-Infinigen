@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--room-count", type=int, default=5, help="Target house rooms")
     ap.add_argument("--frames", type=int, default=1440, help="Frames per scene (1440@24 = 60s)")
     ap.add_argument("--fps", type=int, default=24, help="Video FPS")
-    ap.add_argument("--samples", type=int, default=128, help="Cycles SPP")
+    ap.add_argument("--samples", type=int, default=256, help="Cycles SPP")
     ap.add_argument("--shards", type=int, default=8, help="Render shards (capped at 8 A10s)")
     ap.add_argument("--res-x", type=int, default=640)
     ap.add_argument("--res-y", type=int, default=360)
