@@ -452,6 +452,9 @@ def inject_mixamos(
         str(float(min_cam_dist)),
         "--max-cam-dist",
         str(float(max_cam_dist)),
+        "--resample-tries",
+        "10",
+        "--no-enable-walks",
         "--meta-out",
         str(meta_path),
     ]

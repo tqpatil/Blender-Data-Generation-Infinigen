@@ -1004,10 +1004,13 @@ def main():
         )
     ranked = rank_candidates_by_visibility(candidates, traj)
     # Visibility first; keep a light open-space shuffle among near-ties later via order.
-    scored_ordered = ranked
+    # Cap work so dense rooms with large quotas cannot thrash for hours / get preempted.
+    quota_sum = int(sum(int(v) for v in room_quotas.values()))
+    cand_cap = max(24, min(len(ranked), max(8, quota_sum * 4)))
+    scored_ordered = ranked[:cand_cap]
     print(
-        f"[inject] visibility-ranked candidates={len(scored_ordered)} "
-        f"(from open_spots={len(scored)})",
+        f"[inject] visibility-ranked candidates={len(scored_ordered)}/"
+        f"{len(ranked)} (from open_spots={len(scored)} quota_sum={quota_sum})",
         flush=True,
     )
 
