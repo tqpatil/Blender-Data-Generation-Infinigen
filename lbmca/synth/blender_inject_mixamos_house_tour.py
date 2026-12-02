@@ -1435,13 +1435,15 @@ def main():
         # Time-aligned frustum + unobstructed LOS visibility across the clip.
         time_vis_frames = 0
         try:
+            from mathutils import Vector
+
             cam_obj = bpy.context.scene.camera or next(
                 (o for o in bpy.data.objects if o.type == "CAMERA"), None
             )
             if cam_obj is not None and actor_root_xy:
                 vis_step = 4
                 for fi in range(0, min(n_out, len(actor_root_xy)), vis_step):
-                    bpy.context.scene.frame_set(f_start + fi)
+                    bpy.context.scene.frame_set(fi)
                     bpy.context.view_layer.update()
                     cpos = cam_obj.matrix_world.translation
                     cfwd = -(cam_obj.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
@@ -1461,7 +1463,8 @@ def main():
                         if hit_loc is not None:
                             continue
                     time_vis_frames += vis_step
-        except Exception:
+        except Exception as exc:
+            print(f"[inject] warn time_vis_frames failed: {exc}", flush=True)
             time_vis_frames = 0
 
         used_xy.append((sx, sy))
