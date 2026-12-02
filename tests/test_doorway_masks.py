@@ -4,11 +4,14 @@ from pathlib import Path
 import numpy as np
 
 from lbmca.synth.house_tour_doorways import (
+    apply_temporal_hysteresis,
     dilate_mask,
+    doorway_fallback_screen_poly,
     doorway_slab_bounds,
     project_doorway_quad,
     rasterize_polygon_with_occlusion,
     ray_aabb_t,
+    ray_obb_doorway_t,
     save_doorway_masks_tensor,
     snap_doorway_normal,
 )
@@ -241,7 +244,7 @@ def test_chord_clear_rejects_wall_bound_endpoint():
 
 def test_doorway_slab_ray_and_dilate():
     portal = _door_at_x3()
-    lo, hi = doorway_slab_bounds(portal, thickness=0.20)
+    lo, hi = doorway_slab_bounds(portal, thickness=0.16)
     assert lo[0] < 3.0 < hi[0]
     t = ray_aabb_t(
         np.array([0.0, 0.0, 1.05]),
@@ -250,7 +253,129 @@ def test_doorway_slab_ray_and_dilate():
         hi,
     )
     assert t is not None and 2.8 < t < 3.2
+    t_obb = ray_obb_doorway_t(
+        np.array([0.0, 0.0, 1.05]),
+        np.array([1.0, 0.0, 0.0]),
+        portal,
+        thickness=0.16,
+    )
+    assert t_obb is not None and 2.8 < t_obb < 3.2
+    # Oblique ray still hits the oriented slab (AABB would be looser / wrong).
+    origin = np.array([0.0, -0.8, 1.05])
+    direction = np.array([3.0, 0.8, 0.0])
+    direction = direction / np.linalg.norm(direction)
+    t_oblique = ray_obb_doorway_t(origin, direction, portal, thickness=0.16)
+    assert t_oblique is not None and t_oblique > 0.5
     m = np.zeros((8, 8), dtype=np.uint8)
     m[3, 3] = 1
     d = dilate_mask(m, px=1)
     assert d[3, 3] == 1 and d[2, 3] == 1 and d[3, 2] == 1
+
+
+def test_blocker_in_front_clears_door_pixels():
+    w, h = 160, 120
+    fx = fy = 120.0
+    cx, cy = 80.0, 60.0
+    c2w = _cam_looking_plus_x()
+    portal = _door_at_x3()
+    poly = project_doorway_quad(
+        portal, c2w=c2w, fx=fx, fy=fy, cx=cx, cy=cy, width=w, height=h, blender_cam=True
+    )
+    assert poly is not None
+
+    # Scene depth of a Mixamo standing in front of the door (~1.5m).
+    depth_blocker = np.full((h, w), 1.5, dtype=np.float64)
+    m = np.zeros((h, w), dtype=np.uint8)
+    n = rasterize_polygon_with_occlusion(
+        m,
+        portal,
+        poly,
+        c2w=c2w,
+        fx=fx,
+        fy=fy,
+        cx=cx,
+        cy=cy,
+        blender_cam=True,
+        depth_map=depth_blocker,
+        depth_eps=0.02,
+        dilate_px=0,
+    )
+    assert n == 0
+    assert not m.any()
+
+    # ray_blocked_fn path: anything before t_door clears the pixel.
+    def blocked(_o, _d, max_dist):
+        return float(max_dist) > 1.0  # Mixamo at ~1.5m always blocks before door
+
+    m2 = np.zeros((h, w), dtype=np.uint8)
+    n2 = rasterize_polygon_with_occlusion(
+        m2,
+        portal,
+        poly,
+        c2w=c2w,
+        fx=fx,
+        fy=fy,
+        cx=cx,
+        cy=cy,
+        blender_cam=True,
+        ray_blocked_fn=blocked,
+        depth_eps=0.02,
+        dilate_px=0,
+    )
+    assert n2 == 0
+    assert not m2.any()
+
+
+def test_temporal_hysteresis_fills_single_frame_dropout():
+    arr = np.zeros((5, 8, 8), dtype=np.uint8)
+    arr[1, 2:6, 2:6] = 1
+    arr[3, 2:6, 2:6] = 1
+    # Frame 2 empty while neighbors agree -> filled by consensus.
+    out = apply_temporal_hysteresis(arr, min_neighbor_px=4)
+    assert out[2, 3, 3] == 1
+    assert out[1, 3, 3] == 1 and out[3, 3, 3] == 1
+    # Frame 0 stays empty (no both-side neighbors).
+    assert not out[0].any()
+
+
+def test_edge_on_doorway_still_projects_or_fallback():
+    w, h = 160, 120
+    fx = fy = 120.0
+    cx, cy = 80.0, 60.0
+    # Camera looking +X; door normal nearly perpendicular (edge-on).
+    c2w = _cam_looking_plus_x()
+    portal = {
+        "id": "edge",
+        "center": [3.0, 0.0, 1.05],
+        "normal": [0.0, 1.0, 0.0],
+        "width": 1.0,
+        "height": 2.0,
+    }
+    poly = project_doorway_quad(
+        portal, c2w=c2w, fx=fx, fy=fy, cx=cx, cy=cy, width=w, height=h, blender_cam=True
+    )
+    # May be a thin line polygon or None; fallback must still give a screen region.
+    if poly is None:
+        poly = doorway_fallback_screen_poly(
+            portal, c2w=c2w, fx=fx, fy=fy, cx=cx, cy=cy, width=w, height=h, blender_cam=True
+        )
+    assert poly is not None and len(poly) >= 3
+
+
+def test_wander_legs_are_continuous_no_teleport():
+    from lbmca.synth.blender_inject_mixamos_house_tour import legs_are_continuous
+
+    continuous = [
+        (0.0, 0.0, 1.0, 0.0, 1.0),
+        (1.0, 0.0, 1.0, 2.0, 2.0),
+        (1.0, 2.0, 0.0, 2.0, 1.0),
+        (0.0, 2.0, 0.0, 0.0, 2.0),  # reverse ping-pong, continuous
+    ]
+    assert legs_are_continuous(continuous)
+
+    teleport = [
+        (0.0, 0.0, 1.0, 0.0, 1.0),
+        (1.0, 0.0, 2.0, 0.0, 1.0),
+        (0.0, 0.0, 1.0, 0.0, 1.0),  # jump back to start
+    ]
+    assert not legs_are_continuous(teleport)

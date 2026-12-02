@@ -315,9 +315,8 @@ def project_doorway_quad(
     dist = float(np.linalg.norm(to_door))
     if dist < 1e-6 or dist > max_depth + max(w, h):
         return None
-    # Skip strictly edge-on planes.
-    if abs(float(np.dot(normal, forward))) < 0.04:
-        return None
+    # Keep near-edge-on views: OBB ray tests still resolve the opening.
+    _ = forward  # retained for API/clarity; no edge-on reject
 
     w2c = np.linalg.inv(c2w)
     pts_cam = []
@@ -397,28 +396,36 @@ def rasterize_polygon(mask: np.ndarray, poly: list[tuple[float, float]], value: 
                 mask[y, x_a : x_b + 1] = value
 
 
-def doorway_slab_bounds(portal: dict, *, thickness: float = 0.20) -> tuple[np.ndarray, np.ndarray]:
-    """Axis-aligned world AABB for a thin doorway opening slab."""
+def doorway_frame(portal: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (center, tangent, up, normal, half_extents) for an oriented doorway slab."""
     center = np.asarray(portal["center"], dtype=np.float64)
     normal = np.asarray(portal["normal"], dtype=np.float64)
     nlen = float(np.linalg.norm(normal)) or 1.0
     normal = normal / nlen
     tx, ty = -float(normal[1]), float(normal[0])
     tlen = math.hypot(tx, ty) or 1.0
-    tx, ty = tx / tlen, ty / tlen
-    half_w = 0.5 * float(portal.get("width") or 0.95)
-    half_h = 0.5 * float(portal.get("height") or 2.05)
+    tangent = np.array([tx / tlen, ty / tlen, 0.0], dtype=np.float64)
+    up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    half = np.array(
+        [
+            0.5 * float(portal.get("width") or 0.95),
+            0.5 * float(portal.get("height") or 2.05),
+            0.08,  # default ±0.08m along portal normal; overridden by thickness args
+        ],
+        dtype=np.float64,
+    )
+    return center, tangent, up, normal, half
+
+
+def doorway_slab_bounds(portal: dict, *, thickness: float = 0.16) -> tuple[np.ndarray, np.ndarray]:
+    """Axis-aligned world AABB around the oriented doorway slab (debug/fallback)."""
+    center, tangent, up, normal, half = doorway_frame(portal)
     half_t = 0.5 * float(thickness)
     corners = []
     for s in (-1.0, 1.0):
         for vz in (-1.0, 1.0):
             for st in (-1.0, 1.0):
-                corners.append(
-                    center
-                    + s * half_w * np.array([tx, ty, 0.0])
-                    + vz * half_h * np.array([0.0, 0.0, 1.0])
-                    + st * half_t * normal
-                )
+                corners.append(center + s * half[0] * tangent + vz * half[1] * up + st * half_t * normal)
     arr = np.asarray(corners, dtype=np.float64)
     return arr.min(axis=0), arr.max(axis=0)
 
@@ -454,6 +461,132 @@ def ray_aabb_t(
         return None
     hit = tmin if tmin > 0.05 else tmax
     return float(hit) if hit > 0.05 else None
+
+
+def ray_obb_doorway_t(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    portal: dict,
+    *,
+    thickness: float = 0.16,
+) -> float | None:
+    """Nearest positive ray hit against an oriented doorway rectangle extruded ±thickness/2."""
+    center, tangent, up, normal, _half = doorway_frame(portal)
+    half = np.array(
+        [
+            0.5 * float(portal.get("width") or 0.95),
+            0.5 * float(portal.get("height") or 2.05),
+            0.5 * float(thickness),
+        ],
+        dtype=np.float64,
+    )
+    # Transform ray into OBB local frame (axes = tangent, up, normal).
+    axes = np.stack([tangent, up, normal], axis=0)  # 3x3
+    o_local = axes @ (np.asarray(origin, dtype=np.float64) - center)
+    d_local = axes @ np.asarray(direction, dtype=np.float64)
+    return ray_aabb_t(o_local, d_local, -half, half)
+
+
+def doorway_fallback_screen_poly(
+    portal: dict,
+    *,
+    c2w: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+    blender_cam: bool = True,
+    min_depth: float = 0.25,
+    max_depth: float = 25.0,
+    pad_px: float = 18.0,
+) -> list[tuple[float, float]] | None:
+    """Small screen bbox around projected doorway center/corners when clipped poly is empty."""
+    c2w = np.asarray(c2w, dtype=np.float64)
+    w2c = np.linalg.inv(c2w)
+    center = np.asarray(portal["center"], dtype=np.float64)
+    cam_c = w2c @ np.array([center[0], center[1], center[2], 1.0], dtype=np.float64)
+    if blender_cam:
+        d = -float(cam_c[2])
+    else:
+        d = float(cam_c[2])
+    if d < float(min_depth) or d > float(max_depth):
+        return None
+    if blender_cam:
+        u0 = fx * (float(cam_c[0]) / d) + cx
+        v0 = fy * (-float(cam_c[1]) / d) + cy
+    else:
+        u0 = fx * (float(cam_c[0]) / d) + cx
+        v0 = fy * (float(cam_c[1]) / d) + cy
+    if u0 < -pad_px or u0 > width - 1 + pad_px or v0 < -pad_px or v0 > height - 1 + pad_px:
+        return None
+    # Project corners for a tighter bbox when available.
+    us = [u0]
+    vs = [v0]
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal)) or 1.0
+    normal = normal / nlen
+    tx, ty = -float(normal[1]), float(normal[0])
+    tlen = math.hypot(tx, ty) or 1.0
+    tx, ty = tx / tlen, ty / tlen
+    ww = float(portal.get("width") or 0.95)
+    hh = float(portal.get("height") or 2.05)
+    for s in (-0.5, 0.5):
+        for vz in (-0.5, 0.5):
+            p = center + np.array([s * ww * tx, s * ww * ty, vz * hh], dtype=np.float64)
+            cam = w2c @ np.array([p[0], p[1], p[2], 1.0], dtype=np.float64)
+            if blender_cam:
+                dd = -float(cam[2])
+            else:
+                dd = float(cam[2])
+            if dd < 0.05:
+                continue
+            if blender_cam:
+                us.append(fx * (float(cam[0]) / dd) + cx)
+                vs.append(fy * (-float(cam[1]) / dd) + cy)
+            else:
+                us.append(fx * (float(cam[0]) / dd) + cx)
+                vs.append(fy * (float(cam[1]) / dd) + cy)
+    u_lo = max(0.0, min(us) - pad_px)
+    u_hi = min(float(width - 1), max(us) + pad_px)
+    v_lo = max(0.0, min(vs) - pad_px)
+    v_hi = min(float(height - 1), max(vs) + pad_px)
+    if u_hi <= u_lo or v_hi <= v_lo:
+        return None
+    return [(u_lo, v_lo), (u_hi, v_lo), (u_hi, v_hi), (u_lo, v_hi)]
+
+
+def apply_temporal_hysteresis(masks_thw: np.ndarray, *, min_neighbor_px: int = 8) -> np.ndarray:
+    """Fill single-frame flicker via neighbor consensus without growing onto new actors.
+
+    For empty/sparse frame t, if both neighbors have doorway pixels, OR the
+    neighbor AND consensus into t. This restores dropouts without inventing
+    geometry that neither neighbor agrees on.
+    """
+    arr = (np.asarray(masks_thw) > 0).astype(np.uint8)
+    if arr.ndim != 3 or arr.shape[0] < 3:
+        return arr
+    out = arr.copy()
+    t_count = int(arr.shape[0])
+    for t in range(1, t_count - 1):
+        cur = out[t]
+        n_cur = int(np.count_nonzero(cur))
+        prev = arr[t - 1]
+        nxt = arr[t + 1]
+        n_prev = int(np.count_nonzero(prev))
+        n_nxt = int(np.count_nonzero(nxt))
+        if n_prev < int(min_neighbor_px) or n_nxt < int(min_neighbor_px):
+            continue
+        consensus = (prev > 0) & (nxt > 0)
+        if not np.any(consensus):
+            continue
+        # Sparse/empty: fill with neighbor AND; if empty, OR consensus region.
+        if n_cur == 0:
+            out[t] = np.maximum(out[t], consensus.astype(np.uint8))
+        elif n_cur < max(int(min_neighbor_px), int(0.35 * min(n_prev, n_nxt))):
+            out[t] = np.maximum(out[t], consensus.astype(np.uint8))
+    return out
 
 
 def dilate_mask(mask: np.ndarray, px: int = 2) -> np.ndarray:
@@ -501,9 +634,9 @@ def rasterize_polygon_with_occlusion(
     """Fill visible doorway pixels into a 2D mask via frustum poly + camera rays.
 
     1. Rasterize the projected 2D doorway polygon (frustum gate already applied).
-    2. For each candidate pixel, intersect the camera ray with a thin doorway
-       slab/AABB; mark visible iff the ray hits the slab and nothing blocks it
-       before ``t_hit - depth_eps``.
+    2. For each candidate pixel, intersect the camera ray with an oriented
+       doorway OBB slab; mark visible iff the ray hits the OBB and nothing
+       blocks it before ``t_hit - depth_eps`` (Mixamo/furniture occlude).
     3. Optionally dilate the binary result by ``dilate_px`` pixels.
     """
     h, w = mask.shape[:2]
@@ -515,7 +648,6 @@ def rasterize_polygon_with_occlusion(
     if len(ys) == 0:
         return 0
 
-    aabb_min, aabb_max = doorway_slab_bounds(portal, thickness=float(slab_thickness))
     c2w = np.asarray(c2w, dtype=np.float64)
     cam_pos = c2w[:3, 3]
     R = c2w[:3, :3]
@@ -532,7 +664,7 @@ def rasterize_polygon_with_occlusion(
 
     t_hit = np.full(len(xs), -1.0, dtype=np.float64)
     for k in range(len(xs)):
-        hit = ray_aabb_t(cam_pos, dirs_world[k], aabb_min, aabb_max)
+        hit = ray_obb_doorway_t(cam_pos, dirs_world[k], portal, thickness=float(slab_thickness))
         if hit is not None:
             t_hit[k] = float(hit)
     valid = t_hit > 0.15
@@ -541,11 +673,13 @@ def rasterize_polygon_with_occlusion(
 
     out = np.zeros((h, w), dtype=np.uint8)
     written = 0
+    # Prefer a tight occlusion epsilon so actors in front never light up.
+    occ_eps = min(float(depth_eps), 0.02)
     if depth_map is not None:
         z_cam = np.abs(dirs_cam[:, 2]) / np.maximum(norms[:, 0], 1e-12)
         d_portal = t_hit * z_cam
         d_scene = depth_map[ys, xs]
-        vis = valid & (d_scene >= (d_portal - float(depth_eps)))
+        vis = valid & (d_scene >= (d_portal - float(occ_eps)))
         if np.any(vis):
             out[ys[vis], xs[vis]] = 1
     elif ray_blocked_fn is not None:
@@ -554,7 +688,7 @@ def rasterize_polygon_with_occlusion(
             yk, xk = int(ys[k]), int(xs[k])
             if step > 1 and ((yk % step) != 0 or (xk % step) != 0):
                 continue
-            dist_check = float(t_hit[k]) - float(depth_eps)
+            dist_check = float(t_hit[k]) - float(occ_eps)
             if dist_check <= 0.05 or not ray_blocked_fn(cam_pos, dirs_world[k], dist_check):
                 if step == 1:
                     out[yk, xk] = 1

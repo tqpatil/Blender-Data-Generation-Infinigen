@@ -33,9 +33,9 @@ def _parse(argv=None):
     ap.add_argument("--out-tensor", required=True)
     ap.add_argument("--meta-out", default="")
     ap.add_argument("--stride", type=int, default=1)
-    ap.add_argument("--depth-eps", type=float, default=0.08)
-    ap.add_argument("--mask-pad-m", type=float, default=0.12)
-    ap.add_argument("--dilate-px", type=int, default=2)
+    ap.add_argument("--depth-eps", type=float, default=0.02)
+    ap.add_argument("--mask-pad-m", type=float, default=0.04)
+    ap.add_argument("--dilate-px", type=int, default=0)
     ap.add_argument("--alpha", type=float, default=0.38)
     return ap.parse_args(argv)
 
@@ -178,6 +178,8 @@ def main(argv=None):
     from PIL import Image
 
     from lbmca.synth.house_tour_doorways import (
+        apply_temporal_hysteresis,
+        doorway_fallback_screen_poly,
         project_doorway_quad,
         rasterize_polygon_with_occlusion,
         save_doorway_masks_tensor,
@@ -267,7 +269,7 @@ def main(argv=None):
 
         mask01 = np.zeros((h, w), dtype=np.uint8)
         for p in portals:
-            # Simple 2D frustum gate: project enlarged doorway quad; skip if off-screen.
+            # Frustum gate: project doorway quad; fall back to screen bbox if clipped empty.
             poly = project_doorway_quad(
                 p,
                 c2w=c2w,
@@ -281,6 +283,20 @@ def main(argv=None):
                 min_depth=0.25,
                 max_depth=25.0,
             )
+            if poly is None:
+                poly = doorway_fallback_screen_poly(
+                    p,
+                    c2w=c2w,
+                    fx=fx,
+                    fy=fy,
+                    cx=cx_i,
+                    cy=cy_i,
+                    width=w,
+                    height=h,
+                    blender_cam=True,
+                    min_depth=0.25,
+                    max_depth=25.0,
+                )
             if poly is None:
                 continue
             rasterize_polygon_with_occlusion(
@@ -297,14 +313,18 @@ def main(argv=None):
                 depth_eps=float(args.depth_eps),
                 stride=int(args.stride),
                 value=1,
-                slab_thickness=0.20,
+                slab_thickness=0.16,
                 dilate_px=int(args.dilate_px),
             )
 
         stacked[idx] = mask01
-        if mask01.any():
-            n_nonempty += 1
 
+    # Temporal hysteresis after the raw pass (removes single-frame flicker).
+    stacked = apply_temporal_hysteresis(stacked)
+    n_nonempty = int(np.count_nonzero(stacked.any(axis=(1, 2))))
+
+    for idx, fp in enumerate(frames):
+        mask01 = stacked[idx]
         mask255 = (mask01 * 255).astype(np.uint8)
         Image.fromarray(mask255, mode="L").save(out_mask_dir / fp.name)
 
