@@ -12,21 +12,55 @@ import numpy as np
 DOORWAY_PASS_INDEX_BASE = 100
 
 
-def portals_from_rooms(rooms, *, mid_z: float = 1.5, width: float = 1.0, height: float = 2.1) -> list[dict]:
+def room_records_from_rooms(rooms) -> list[dict]:
+    """Serialize stable room bounds used by camera and actor planning."""
+    import procfunc as pf
+
+    records: list[dict] = []
+    selected = {int(room.room_index) for room in rooms}
+    for visit_index, room in enumerate(rooms):
+        lo, hi = pf.ops.attr.bbox_min_max(room.floor, global_coords=True)
+        room_id = int(room.room_index)
+        records.append(
+            {
+                "id": room_id,
+                "visit_index": int(visit_index),
+                "bounds_xy": [
+                    [float(lo[0]), float(lo[1])],
+                    [float(hi[0]), float(hi[1])],
+                ],
+                "center": [
+                    0.5 * (float(lo[0]) + float(hi[0])),
+                    0.5 * (float(lo[1]) + float(hi[1])),
+                    float(lo[2]),
+                ],
+                "neighbors": sorted(
+                    int(i)
+                    for i in set((room.neighbors or {}).values())
+                    if int(i) in selected
+                ),
+            }
+        )
+    return records
+
+
+def portals_from_rooms(rooms, *, mid_z: float | None = None, width: float = 0.95, height: float = 2.05) -> list[dict]:
     """Build unique room-room doorway records from Inf2 HouseRoomResult-like objects."""
     by_idx = {int(r.room_index): r for r in rooms}
     out: list[dict] = []
     seen: set[tuple[int, int]] = set()
     for room in rooms:
-        # Approximate room centroid from floor bbox if available.
+        # Room floor bbox for floor_z and wall-normal snapping.
         try:
             import procfunc as pf
 
             lo, hi = pf.ops.attr.bbox_min_max(room.floor, global_coords=True)
             rcx = 0.5 * (float(lo[0]) + float(hi[0]))
             rcy = 0.5 * (float(lo[1]) + float(hi[1]))
+            floor_z = float(lo[2])
         except Exception:
             rcx = rcy = 0.0
+            floor_z = 0.0
         for wall, ni in (room.neighbors or {}).items():
             a, b = int(room.room_index), int(ni)
             key = (min(a, b), max(a, b))
@@ -38,7 +72,6 @@ def portals_from_rooms(rooms, *, mid_z: float = 1.5, width: float = 1.0, height:
                 continue
             cx, cy = centers[wall]
             cx, cy = float(cx), float(cy)
-            # Normal roughly toward neighbor centroid.
             nb = by_idx[b]
             try:
                 import procfunc as pf
@@ -46,18 +79,25 @@ def portals_from_rooms(rooms, *, mid_z: float = 1.5, width: float = 1.0, height:
                 nlo, nhi = pf.ops.attr.bbox_min_max(nb.floor, global_coords=True)
                 ncx = 0.5 * (float(nlo[0]) + float(nhi[0]))
                 ncy = 0.5 * (float(nlo[1]) + float(nhi[1]))
+                nfloor_z = float(nlo[2])
             except Exception:
                 ncx, ncy = cx + 1.0, cy
-            nx, ny = ncx - cx, ncy - cy
-            nlen = math.hypot(nx, ny) or 1.0
-            nx, ny = nx / nlen, ny / nlen
+                nfloor_z = floor_z
+            # Snap normal to the dominant axis between the two rooms so the
+            # doorway plane sits flush with Inf2's axis-aligned shared wall.
+            dx, dy = ncx - rcx, ncy - rcy
+            if abs(dx) >= abs(dy):
+                nx, ny = (1.0 if dx >= 0.0 else -1.0), 0.0
+            else:
+                nx, ny = 0.0, (1.0 if dy >= 0.0 else -1.0)
+            cz = float(mid_z) if mid_z is not None else float(min(floor_z, nfloor_z) + 0.5 * float(height))
             pid = len(out)
             out.append(
                 {
                     "id": f"{key[0]}-{key[1]}",
                     "a": key[0],
                     "b": key[1],
-                    "center": [cx, cy, float(mid_z)],
+                    "center": [cx, cy, cz],
                     "normal": [nx, ny, 0.0],
                     "width": float(width),
                     "height": float(height),
@@ -69,12 +109,19 @@ def portals_from_rooms(rooms, *, mid_z: float = 1.5, width: float = 1.0, height:
     return out
 
 
-def write_doorways_json(path: Path, portals: list[dict], *, allowed_rooms: list[int] | None = None) -> None:
+def write_doorways_json(
+    path: Path,
+    portals: list[dict],
+    *,
+    allowed_rooms: list[int] | None = None,
+    rooms: list[dict] | None = None,
+) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "format": "lbmca_house_tour_doorways_v1",
+        "format": "lbmca_house_tour_layout_v2",
         "allowed_rooms": list(allowed_rooms or []),
+        "rooms": list(rooms or []),
         "doorways": portals,
     }
     path.write_text(json.dumps(payload, indent=2))
@@ -280,6 +327,136 @@ def rasterize_polygon(mask: np.ndarray, poly: list[tuple[float, float]], value: 
             x_b = min(w - 1, int(math.ceil(xs[i + 1])))
             if x_b >= x_a:
                 mask[y, x_a : x_b + 1] = value
+
+
+def rasterize_polygon_with_occlusion(
+    mask: np.ndarray,
+    portal: dict,
+    poly: list[tuple[float, float]],
+    *,
+    c2w: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    blender_cam: bool = True,
+    depth_map: np.ndarray | None = None,
+    ray_blocked_fn=None,
+    depth_eps: float = 0.08,
+    stride: int = 1,
+    value: int = 1,
+) -> int:
+    """Fill visible pixels of a doorway quad into ``mask``.
+
+    A pixel inside ``poly`` is marked ``value`` only if nothing occludes the
+    doorway plane along that camera ray:
+    - If ``depth_map`` (H, W) is given: visible iff ``depth_map[y, x] >= d_portal - depth_eps``.
+    - If ``ray_blocked_fn(origin, direction, max_dist) -> bool`` is given:
+      visible iff ``not ray_blocked_fn(cam_pos, ray_dir, d_portal - depth_eps)``.
+    Returns the number of visible pixels written.
+    """
+    h, w = mask.shape[:2]
+    if len(poly) < 3:
+        return 0
+    cand = np.zeros((h, w), dtype=np.uint8)
+    rasterize_polygon(cand, poly, value=1)
+    ys, xs = np.nonzero(cand)
+    if len(ys) == 0:
+        return 0
+
+    center = np.asarray(portal["center"], dtype=np.float64)
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal)) or 1.0
+    normal = normal / nlen
+    c2w = np.asarray(c2w, dtype=np.float64)
+    cam_pos = c2w[:3, 3]
+    R = c2w[:3, :3]
+
+    # Compute world-space ray directions for candidate pixels.
+    u = xs.astype(np.float64) + 0.5
+    v = ys.astype(np.float64) + 0.5
+    if blender_cam:
+        # Blender cam: +X right, +Y up, -Z forward.
+        dirs_cam = np.stack([(u - cx) / fx, -(v - cy) / fy, -np.ones_like(u)], axis=-1)
+    else:
+        # OpenCV cam: +X right, +Y down, +Z forward.
+        dirs_cam = np.stack([(u - cx) / fx, (v - cy) / fy, np.ones_like(u)], axis=-1)
+    dirs_world = dirs_cam @ R.T
+    norms = np.linalg.norm(dirs_world, axis=-1, keepdims=True)
+    dirs_world = dirs_world / np.maximum(norms, 1e-12)
+
+    # Ray-plane intersection distance t along unit ray.
+    denom = dirs_world @ normal
+    numer = float(np.dot(center - cam_pos, normal))
+    valid = np.abs(denom) > 1e-6
+    t_ray = np.where(valid, numer / np.where(valid, denom, 1.0), -1.0)
+    valid = valid & (t_ray > 0.15)
+    if not np.any(valid):
+        return 0
+
+    written = 0
+    if depth_map is not None:
+        # Convert ray distance to camera-Z depth if needed: z = t * |z_cam_unit|
+        z_cam = np.abs(dirs_cam[:, 2]) / np.maximum(norms[:, 0], 1e-12)
+        d_portal = t_ray * z_cam
+        d_scene = depth_map[ys, xs]
+        vis = valid & (d_scene >= (d_portal - float(depth_eps)))
+        if np.any(vis):
+            mask[ys[vis], xs[vis]] = value
+            written = int(np.count_nonzero(vis))
+        return written
+
+    if ray_blocked_fn is not None:
+        step = max(1, int(stride))
+        if step == 1:
+            for k in np.nonzero(valid)[0]:
+                dist_check = float(t_ray[k]) - float(depth_eps)
+                if dist_check <= 0.05 or not ray_blocked_fn(cam_pos, dirs_world[k], dist_check):
+                    mask[ys[k], xs[k]] = value
+                    written += 1
+        else:
+            # Evaluate on a stride x stride grid and fill local blocks.
+            grid_mask = np.zeros((h, w), dtype=np.uint8)
+            for k in np.nonzero(valid)[0]:
+                yk, xk = int(ys[k]), int(xs[k])
+                if (yk % step) != 0 or (xk % step) != 0:
+                    continue
+                dist_check = float(t_ray[k]) - float(depth_eps)
+                if dist_check <= 0.05 or not ray_blocked_fn(cam_pos, dirs_world[k], dist_check):
+                    y1 = min(h, yk + step)
+                    x1 = min(w, xk + step)
+                    grid_mask[yk:y1, xk:x1] = 1
+            vis_mask = (cand > 0) & (grid_mask > 0)
+            mask[vis_mask] = value
+            written = int(np.count_nonzero(vis_mask))
+        return written
+
+    mask[ys[valid], xs[valid]] = value
+    return int(np.count_nonzero(valid))
+
+
+def save_doorway_masks_tensor(masks_thw: np.ndarray, out_path: Path) -> dict[str, Any]:
+    """Save stacked binary doorway masks [T, H, W] (uint8, values {0, 1}) as a .pt tensor."""
+    arr = (np.asarray(masks_thw) > 0).astype(np.uint8)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import torch
+
+        tensor = torch.from_numpy(arr)
+        torch.save(tensor, out_path)
+        backend = "torch"
+    except Exception:
+        # Fallback: save .npy alongside if torch is unavailable in a minimal env.
+        np.save(out_path.with_suffix(".npy"), arr)
+        backend = "numpy_fallback"
+    return {
+        "path": str(out_path),
+        "shape": list(arr.shape),
+        "dtype": "uint8",
+        "backend": backend,
+        "nonzero_frames": int(np.count_nonzero(arr.any(axis=(1, 2)))) if arr.ndim == 3 else 0,
+    }
 
 
 def annotate_sequence(
