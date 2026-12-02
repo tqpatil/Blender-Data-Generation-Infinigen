@@ -519,13 +519,19 @@ def _stable_room_far_axis(
     window_occluders: Sequence[Mapping[str, Any]] | None,
     prefer_dir: Sequence[float] | None = None,
     min_prefer_align: float = -1.0,
+    apertures: Sequence[Mapping[str, Any]] | None = None,
+    allow_door_rays: bool = False,
 ) -> tuple[Array, float]:
-    """Furthest indoor wall axis inside one room AABB (windows count as walls)."""
+    """Furthest indoor open axis inside one room AABB (windows count as walls).
+
+    When ``allow_door_rays`` is True, interior doorways are treated as open so the
+    camera can prefer looking toward the next portal instead of a near wall.
+    """
     direction, dist = furthest_visible_direction(
         eye_xy,
         bounds_xy=bounds_xy,
         room_bounds=[bounds_xy] if bounds_xy is not None else None,
-        apertures=None,  # stay inside this room — no doorway leak / flicker
+        apertures=apertures if allow_door_rays else None,
         window_occluders=window_occluders,
         n_samples=36,
         prefer_dir=prefer_dir,
@@ -539,7 +545,7 @@ def _stable_room_far_axis(
             eye_xy,
             bounds_xy=bounds_xy,
             room_bounds=[bounds_xy] if bounds_xy is not None else None,
-            apertures=None,
+            apertures=apertures if allow_door_rays else None,
             window_occluders=window_occluders,
             n_samples=36,
             prefer_dir=prefer_dir,
@@ -548,6 +554,82 @@ def _stable_room_far_axis(
             walls_only=True,
         )
     return direction, dist
+
+
+def _portal_between_rooms(
+    apertures: Sequence[Mapping[str, Any]] | None,
+    room_a: int | None,
+    room_b: int | None,
+) -> Mapping[str, Any] | None:
+    if apertures is None or room_a is None or room_b is None:
+        return None
+    a, b = int(room_a), int(room_b)
+    best = None
+    best_score = -1.0
+    for aperture in indoor_look_apertures(apertures):
+        ra = int(aperture.get("room_a", -1))
+        rb = int(aperture.get("room_b", -1))
+        if {ra, rb} != {a, b}:
+            continue
+        # Prefer wider / better-centered interior doors.
+        half = float(aperture.get("half_along_m", 0.35))
+        score = half
+        if score > best_score:
+            best_score = score
+            best = aperture
+    return best
+
+
+def portal_aim_direction(
+    eye_xy: Sequence[float],
+    aperture: Mapping[str, Any],
+    *,
+    bounds_xy: Sequence[float] | None = None,
+    window_occluders: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[Array, float, bool]:
+    """Unit XY toward a portal center, clear distance, and whether the door is visible."""
+    origin = np.asarray(eye_xy[:2], dtype=np.float64)
+    center = np.asarray(aperture.get("center_xy", origin), dtype=np.float64)
+    delta = center - origin
+    nrm = float(np.linalg.norm(delta))
+    if nrm <= _EPS:
+        return np.asarray([0.0, 1.0], dtype=np.float64), 0.0, False
+    direction = delta / nrm
+    dist = clear_view_distance(
+        origin,
+        direction,
+        bounds_xy=bounds_xy,
+        apertures=[aperture],
+        window_occluders=window_occluders,
+        walls_only=True,
+        max_range_m=max(nrm + 0.5, 4.0),
+    )
+    # Visible if we can see most of the way to the portal (doorway counts as open).
+    visible = dist >= max(0.55 * nrm, 0.85)
+    return direction, float(dist), bool(visible)
+
+
+def open_side_direction(
+    eye_xy: Sequence[float],
+    *,
+    bounds_xy: Sequence[float] | None,
+    window_occluders: Sequence[Mapping[str, Any]] | None = None,
+    apertures: Sequence[Mapping[str, Any]] | None = None,
+    prefer_dir: Sequence[float] | None = None,
+) -> tuple[Array, float]:
+    """Longest clear indoor view (the 'more open' side), optionally door-aware."""
+    return furthest_visible_direction(
+        eye_xy,
+        bounds_xy=bounds_xy,
+        room_bounds=[bounds_xy] if bounds_xy is not None else None,
+        apertures=apertures,
+        window_occluders=window_occluders,
+        n_samples=48,
+        prefer_dir=prefer_dir,
+        prefer_bonus_m=0.35 if prefer_dir is not None else 0.0,
+        min_prefer_align=-0.15 if prefer_dir is not None else -1.0,
+        walls_only=True,
+    )
 
 
 def compose_room_survey_looks(
@@ -571,14 +653,14 @@ def compose_room_survey_looks(
     window_occluders: Sequence[Mapping[str, Any]] | None = None,
     handoff_clear_m: float = 7.5,
 ) -> Array:
-    """Build look targets as a smooth per-room furthest-wall interpolation.
+    """Build look targets: open-side lock with smooth portal handoff.
 
-    Holds the room's furthest-wall axis, then eases toward the *next* room's
-    far axis once aim clearance *or remaining path in the stay* drops below
-    ``handoff_clear_m`` (no snaps).
+    Start each room facing the more-open indoor hemisphere. If the doorway to
+    the next room is visible, ease toward it; otherwise hold the open axis and
+    slerp to the portal as clearance / path remaining shrinks (no snaps).
     """
     del actors, leave_horizon_s, actor_max_dist_m, room_sweep_half_deg
-    del sweep_rate_deg_s, sweep_jitter, rng, grid, room_bounds, apertures
+    del sweep_rate_deg_s, sweep_jitter, rng, grid, room_bounds
 
     eye = _as_xyz(eyes, "eyes")
     times = np.asarray(times_s, dtype=np.float64)
@@ -587,10 +669,12 @@ def compose_room_survey_looks(
     if len(room_ids) != len(eye):
         raise ValueError("room_ids must match eyes")
 
+    door_apertures = indoor_look_apertures(apertures)
     looks = np.empty_like(eye)
     index = 0
     prev_dir: Array | None = None
-    handoff_start = max(float(handoff_clear_m), 0.5)
+    # Slightly longer handoff window → less doorway jitter.
+    handoff_start = max(float(handoff_clear_m), 1.0)
     while index < len(eye):
         end = index + 1
         while end < len(room_ids) and room_ids[end] == room_ids[index]:
@@ -602,55 +686,82 @@ def compose_room_survey_looks(
         if info is not None:
             centroid = info["centroid_xy"]
         else:
-            # Path-ahead proxy when room AABB metadata is missing — never the
-            # stay entry eye (that makes the fallback look backward).
             ahead_i = min(end - 1, mid + max(1, (end - index) // 4))
             centroid = (float(eye[ahead_i][0]), float(eye[ahead_i][1]))
 
-        # Next-room far axis first — used to keep this room's lock compatible
-        # with the upcoming handoff (avoid locking SE then fighting to north).
+        next_rid = room_ids[end] if end < len(eye) else None
+        portal = _portal_between_rooms(door_apertures, rid, next_rid)
+        portal_dir = None
+        portal_visible = False
+        if portal is not None:
+            portal_dir, _portal_dist, portal_visible = portal_aim_direction(
+                eye[index][:2],
+                portal,
+                bounds_xy=bounds,
+                window_occluders=window_occluders,
+            )
+
+        # Next aim: portal first (stable through doorways), else next-room open axis.
         next_dir = None
-        next_bounds = None
-        if end < len(eye):
-            next_rid = room_ids[end]
+        if portal_dir is not None:
+            next_dir = portal_dir
+        elif end < len(eye):
             next_info = (
                 room_info.get(int(next_rid)) if next_rid is not None else None
             )
             next_bounds = next_info.get("bounds_xy") if next_info is not None else None
-            next_dir, _ = _stable_room_far_axis(
+            next_dir, _ = open_side_direction(
                 eye[end][:2],
                 bounds_xy=next_bounds,
                 window_occluders=window_occluders,
-                prefer_dir=None,
+                apertures=None,
             )
 
-        # One locked furthest-wall axis for the whole room stay (entry+mid vote).
-        prefer_lock = next_dir if next_dir is not None else prev_dir
-        dir_a, dist_a = _stable_room_far_axis(
+        # Open-side lock at entry (do not inherit a near-wall bias from next_dir).
+        open_dir, open_dist = open_side_direction(
             eye[index][:2],
             bounds_xy=bounds,
             window_occluders=window_occluders,
-            prefer_dir=prefer_lock,
-            min_prefer_align=0.0 if next_dir is not None else -1.0,
+            apertures=door_apertures if portal_visible else None,
+            prefer_dir=portal_dir if portal_visible else None,
         )
-        dir_b, dist_b = _stable_room_far_axis(
+        mid_dir, mid_dist = open_side_direction(
             eye[mid][:2],
             bounds_xy=bounds,
             window_occluders=window_occluders,
-            prefer_dir=dir_a if next_dir is None else next_dir,
-            min_prefer_align=0.0 if next_dir is not None else -1.0,
+            apertures=None,
+            prefer_dir=open_dir,
         )
-        # Prefer the longer open axis — mid-stay sample often sees the true far wall.
-        if float(dist_b) > float(dist_a) + 0.15:
-            locked_dir, locked_dist = dir_b, dist_b
+        if float(mid_dist) > float(open_dist) + 0.25 and float(
+            np.dot(mid_dir, open_dir)
+        ) >= -0.15:
+            locked_dir, locked_dist = mid_dir, mid_dist
         else:
-            locked_dir, locked_dist = dir_a, dist_a
+            locked_dir, locked_dist = open_dir, open_dist
+
+        # If the first portal is already visible, start partway toward it so we
+        # don't stare into a short wall when the open axis is orthogonal to travel.
+        start_dir = locked_dir
+        if portal_visible and portal_dir is not None:
+            align = float(np.dot(locked_dir, portal_dir))
+            # Soft pull toward the door when open axis is not already door-aligned.
+            if align < 0.85:
+                a3 = np.asarray([locked_dir[0], locked_dir[1], 0.0], dtype=np.float64)
+                b3 = np.asarray([portal_dir[0], portal_dir[1], 0.0], dtype=np.float64)
+                # Keep majority open-side; door gets a modest early weight.
+                start_dir = slerp(a3, b3, 0.35)[:2]
+                nrm = float(np.linalg.norm(start_dir))
+                start_dir = start_dir / nrm if nrm > _EPS else locked_dir
+
         if locked_dist <= 0.35 and bounds is not None:
             locked_dir, locked_dist = furthest_wall_direction(eye[mid][:2], bounds)
+            start_dir = locked_dir
         if locked_dist <= 0.35:
-            # Prefer room centroid / travel-ahead — never entry→mid (looks back).
             delta = np.asarray(
-                [float(centroid[0]) - float(eye[mid][0]), float(centroid[1]) - float(eye[mid][1])],
+                [
+                    float(centroid[0]) - float(eye[mid][0]),
+                    float(centroid[1]) - float(eye[mid][1]),
+                ],
                 dtype=np.float64,
             )
             nrm = float(np.linalg.norm(delta))
@@ -663,18 +774,21 @@ def compose_room_survey_looks(
                 delta / nrm if nrm > _EPS else np.asarray([0.0, 1.0], dtype=np.float64)
             )
             locked_dist = 2.0
-        # If room metadata lacked a real centroid (eye-as-centroid), avoid locking
-        # to a near-zero / backward fallback when travel continues forward.
+            start_dir = locked_dir
         if bounds is None and info is None and end - index >= 2:
             travel = eye[end - 1][:2] - eye[index][:2]
             travel_n = float(np.linalg.norm(travel))
             if travel_n > _EPS and float(np.dot(locked_dir, travel / travel_n)) < -0.15:
                 locked_dir = travel / travel_n
                 locked_dist = max(float(locked_dist), 2.0)
+                start_dir = locked_dir
         if next_dir is None:
             next_dir = locked_dir
 
-        # Precompute remaining path length from each frame to the stay end.
+        # Ease from start_dir → locked open axis over the first ~1s of the stay
+        # when the door was not initially visible (user's interpolate case).
+        t0 = float(times[index])
+        ease_s = 1.15
         remain = np.zeros(end - index, dtype=np.float64)
         acc = 0.0
         for k in range(end - 1, index - 1, -1):
@@ -683,31 +797,39 @@ def compose_room_survey_looks(
             remain[k - index] = acc
 
         for i in range(index, end):
-            direction = np.asarray([locked_dir[0], locked_dir[1]], dtype=np.float64)
+            # Base lock: open-side (with optional early door bias via start_dir).
+            u_ease = float(np.clip((float(times[i]) - t0) / ease_s, 0.0, 1.0))
+            u_ease = u_ease * u_ease * (3.0 - 2.0 * u_ease)
+            a3 = np.asarray([start_dir[0], start_dir[1], 0.0], dtype=np.float64)
+            b3 = np.asarray([locked_dir[0], locked_dir[1], 0.0], dtype=np.float64)
+            direction = slerp(a3, b3, u_ease)[:2]
             nrm = float(np.linalg.norm(direction))
             direction = direction / nrm if nrm > _EPS else locked_dir
-            # Distance follows the wall as the camera moves (stable direction).
+
             dist = clear_view_distance(
                 eye[i][:2],
                 direction,
                 bounds_xy=bounds,
+                apertures=door_apertures,
                 window_occluders=window_occluders,
                 walls_only=True,
             )
-            # Ease toward the next room when near the far wall *or* near the exit.
             path_left = float(remain[i - index])
-            trigger = min(float(dist), path_left)
+            # Prefer path remaining for handoff so we don't whip toward the door
+            # solely because the open-side wall is close beside us.
+            trigger = 0.65 * path_left + 0.35 * float(dist)
             if end < len(eye) and trigger < handoff_start:
                 blend = 1.0 - trigger / handoff_start
                 blend = float(np.clip(blend, 0.0, 1.0))
                 blend = blend * blend * (3.0 - 2.0 * blend)
+                # Cap early handoff so doorway turns stay gradual.
+                blend = min(blend, 0.92)
                 a3 = np.asarray([direction[0], direction[1], 0.0], dtype=np.float64)
                 b3 = np.asarray([next_dir[0], next_dir[1], 0.0], dtype=np.float64)
                 s = slerp(a3, b3, blend)
                 direction = np.asarray([s[0], s[1]], dtype=np.float64)
                 nrm = float(np.linalg.norm(direction))
                 direction = direction / nrm if nrm > _EPS else locked_dir
-            # Keep look distance deep even when the current wall is close.
             if dist < 0.5:
                 dist = max(float(locked_dist), 1.5)
             aim_span = max(0.85 * max(float(dist), 2.5), 2.0)
