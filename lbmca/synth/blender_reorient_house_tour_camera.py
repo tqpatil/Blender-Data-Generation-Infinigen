@@ -29,7 +29,7 @@ def _parse(argv=None):
     ap.add_argument("--meta-out", default="")
     ap.add_argument("--blend-m", type=float, default=1.25)
     ap.add_argument("--max-displace-m", type=float, default=0.08)
-    ap.add_argument("--max-turn-deg", type=float, default=8.0)
+    ap.add_argument("--max-turn-deg", type=float, default=4.0)
     return ap.parse_args(argv)
 
 

@@ -2,11 +2,11 @@
 
   # Official Inf2 house_tour + Mixamos (random 4–6 rooms, clamp+OIDN):
   modal run --detach modal/modal_synth_infinigen_house_tour.py \\
-    --seeds 101,103,107,109 --frames 720 --samples 96 --room-count 6 --with-mixamos
+    --seeds 101,103,107,109 --frames 1440 --samples 128 --room-count 6 --with-mixamos
 
   # Empty-house tour only:
   modal run --detach modal/modal_synth_infinigen_house_tour.py \\
-    --seeds 0 --frames 720 --no-with-mixamos
+    --seeds 0 --frames 1440 --no-with-mixamos
 """
 
 from __future__ import annotations
@@ -37,9 +37,9 @@ GEN_MEM_MB = 16384
 GEN_TIMEOUT_SEC = 60 * 40
 RENDER_GPU = "A10"
 RENDER_SHARDS = 8
-RENDER_TIMEOUT_SEC = 60 * 180
+RENDER_TIMEOUT_SEC = 60 * 240
 MIXAMO_REMOTE = f"{REMOTE_LBMCA}/models/mixamo/realistic"
-PIPELINE_VERSION = "room-orbit-v3-smooth"
+PIPELINE_VERSION = "room-orbit-v3-slow"
 
 app = modal.App("lbmca-synth-infinigen-house-tour")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=False)
@@ -152,8 +152,9 @@ def build_house_tour(
 ) -> dict:
     """CPU-only: plan calm one-orbit-per-room tour + save .blend (no Cycles).
 
-    When ``cam_speed_lo/hi`` are <=0, speed is matched to path length so a fixed
-    30s clip (720@24) covers the tour. Positive values keep an explicit override.
+    When ``cam_speed_lo/hi`` are <=0, speed is matched to path length so the
+    clip duration (frames/24) covers the tour. Default 1440@24 ≈ 60s is ~half
+    the prior 30s tour speed. Positive speed values keep an explicit override.
     """
     import os
 
@@ -731,12 +732,17 @@ def render_house_tour_shard(
                 "    import bpy",
                 "    bpy.context.scene.render.threads_mode = 'FIXED'",
                 "    bpy.context.scene.render.threads = 4",
-                "    # Fireflies: clamp indirect ~5 + Cycles denoising (OIDN/OptiX).",
+                "    # Fireflies + shimmer: clamps, tighter adaptive noise, OIDN.",
                 "    try:",
                 "        cyc = bpy.context.scene.cycles",
                 "        cyc.sample_clamp_indirect = 5.0",
                 "        cyc.sample_clamp_direct = 20.0",
-                "        print('[render-wrap] clamp direct=20 indirect=5; denoise=BEST+IMAGE_DENOISED', flush=True)",
+                "        cyc.use_adaptive_sampling = True",
+                "        # Default Blender adaptive threshold is ~0.01; tighten for less shimmer.",
+                "        cyc.adaptive_threshold = 0.005",
+                "        if hasattr(cyc, 'adaptive_min_samples'):",
+                "            cyc.adaptive_min_samples = max(int(getattr(cyc, 'adaptive_min_samples', 0) or 0), 64)",
+                "        print('[render-wrap] clamp d=20 i=5; adaptive_threshold=0.005; denoise=BEST', flush=True)",
                 "    except Exception as e:",
                 "        print(f'[render-wrap] clamp skipped: {e}', flush=True)",
                 "    # Official example requests raw IMAGE; swap to IMAGE_DENOISED so OIDN runs.",
@@ -1084,7 +1090,7 @@ def run_house_tour_pilot(
     seeds: list[int] | None = None,
     room_count: int = 5,
     frames: int = 48,
-    samples: int = 96,
+    samples: int = 128,
     resolution: tuple[int, int] = (640, 360),
     max_build_attempts: int = 12,
     shards: int = RENDER_SHARDS,
@@ -1305,8 +1311,8 @@ def run_house_tour_batch(
     count: int,
     start_seed: int,
     room_count: int = 6,
-    frames: int = 720,
-    samples: int = 72,
+    frames: int = 1440,
+    samples: int = 128,
     resolution: tuple[int, int] = (640, 360),
     shards: int = 8,
     fps: int = 24,
@@ -1422,8 +1428,8 @@ def run_house_tour_batch(
 def main(
     seeds: str = "0,1,2,3,5,7,11",
     room_count: int = 5,
-    frames: int = 720,
-    samples: int = 96,
+    frames: int = 1440,
+    samples: int = 128,
     res_x: int = 640,
     res_y: int = 360,
     shards: int = RENDER_SHARDS,
