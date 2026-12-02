@@ -669,7 +669,7 @@ def render_house_tour_shard(
     frames: int,
     frame_start: int,
     frame_end: int,
-    samples: int = 96,
+    samples: int = 256,
     resolution: tuple[int, int] = (640, 360),
     device: str = "CPU",
     blend_name: str = "scene.blend",
@@ -732,17 +732,20 @@ def render_house_tour_shard(
                 "    import bpy",
                 "    bpy.context.scene.render.threads_mode = 'FIXED'",
                 "    bpy.context.scene.render.threads = 4",
-                "    # Fireflies + shimmer: clamps, tighter adaptive noise, OIDN.",
+                "    # Fireflies + shimmer: tight clamps, low adaptive noise, static seed, OIDN albedo+normal.",
                 "    try:",
                 "        cyc = bpy.context.scene.cycles",
-                "        cyc.sample_clamp_indirect = 5.0",
-                "        cyc.sample_clamp_direct = 20.0",
+                "        cyc.sample_clamp_indirect = 3.0",
+                "        cyc.sample_clamp_direct = 10.0",
                 "        cyc.use_adaptive_sampling = True",
-                "        # Default Blender adaptive threshold is ~0.01; tighten for less shimmer.",
-                "        cyc.adaptive_threshold = 0.005",
+                "        cyc.adaptive_threshold = 0.002",
                 "        if hasattr(cyc, 'adaptive_min_samples'):",
-                "            cyc.adaptive_min_samples = max(int(getattr(cyc, 'adaptive_min_samples', 0) or 0), 64)",
-                "        print('[render-wrap] clamp d=20 i=5; adaptive_threshold=0.005; denoise=BEST', flush=True)",
+                "            cyc.adaptive_min_samples = max(int(getattr(cyc, 'adaptive_min_samples', 0) or 0), 96)",
+                "        if hasattr(cyc, 'use_animated_seed'):",
+                "            cyc.use_animated_seed = False",
+                "        if hasattr(cyc, 'denoising_input_passes'):",
+                "            cyc.denoising_input_passes = 'RGB_ALBEDO_NORMAL'",
+                "        print('[render-wrap] clamp d=10 i=3; adaptive_threshold=0.002 min=96 static_seed denoise=BEST', flush=True)",
                 "    except Exception as e:",
                 "        print(f'[render-wrap] clamp skipped: {e}', flush=True)",
                 "    # Official example requests raw IMAGE; swap to IMAGE_DENOISED so OIDN runs.",
@@ -756,8 +759,8 @@ def render_house_tour_shard(
                 "            else:",
                 "                fixed.append(rp)",
                 "        kwargs['render_passes'] = fixed",
-                "    kwargs['sample_clamp_indirect'] = 5.0",
-                "    kwargs['sample_clamp_direct'] = 20.0",
+                "    kwargs['sample_clamp_indirect'] = 3.0",
+                "    kwargs['sample_clamp_direct'] = 10.0",
                 "    try:",
                 "        return orig(**kwargs, device_type=device, denoise_mode=DenoiseMode.BEST)",
                 "    except TypeError:",
@@ -1098,7 +1101,7 @@ def run_house_tour_pilot(
     seeds: list[int] | None = None,
     room_count: int = 5,
     frames: int = 48,
-    samples: int = 128,
+    samples: int = 256,
     resolution: tuple[int, int] = (640, 360),
     max_build_attempts: int = 12,
     shards: int = RENDER_SHARDS,
@@ -1224,12 +1227,13 @@ def run_house_tour_pilot(
                 actors = inj.get("actors") or []
                 has_walker = any(
                     a.get("role") == "walker"
-                    and float(((a.get("walk") or {}).get("moved_m") or 0.0)) > 0.5
+                    and float(((a.get("walk") or {}).get("moved_m") or 0.0)) > 1.5
+                    and int(a.get("walker_visible_frames") or 0) >= 48
                     for a in actors
                 )
                 if not has_walker:
                     print(
-                        f"[pilot] seed={seed} no translating walker placed — trying next",
+                        f"[pilot] seed={seed} no visible translating walker (>=48 frames) — trying next",
                         flush=True,
                     )
                     continue
@@ -1334,7 +1338,7 @@ def run_house_tour_batch(
     start_seed: int,
     room_count: int = 6,
     frames: int = 1440,
-    samples: int = 128,
+    samples: int = 256,
     resolution: tuple[int, int] = (640, 360),
     shards: int = 8,
     fps: int = 24,
@@ -1451,7 +1455,7 @@ def main(
     seeds: str = "0,1,2,3,5,7,11",
     room_count: int = 5,
     frames: int = 1440,
-    samples: int = 128,
+    samples: int = 256,
     res_x: int = 640,
     res_y: int = 360,
     shards: int = RENDER_SHARDS,

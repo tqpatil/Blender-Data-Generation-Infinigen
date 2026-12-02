@@ -192,6 +192,42 @@ def _infer_blender_cam(c2w: np.ndarray) -> bool:
     return float(y_axis[2]) > 0.0
 
 
+def _clip_polygon_near_plane(
+    pts_cam: list[np.ndarray],
+    *,
+    near: float = 0.05,
+    blender_cam: bool = True,
+) -> list[np.ndarray]:
+    """Sutherland-Hodgman clip a 3D camera-space polygon against the near plane."""
+    if not pts_cam:
+        return []
+
+    def _inside(p: np.ndarray) -> bool:
+        return float(p[2]) <= -near if blender_cam else float(p[2]) >= near
+
+    def _intersect(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        z_target = -near if blender_cam else near
+        dz = float(b[2] - a[2])
+        t = 0.0 if abs(dz) < 1e-12 else (z_target - float(a[2])) / dz
+        t = max(0.0, min(1.0, t))
+        return a + t * (b - a)
+
+    out: list[np.ndarray] = []
+    n = len(pts_cam)
+    for i in range(n):
+        cur = pts_cam[i]
+        nxt = pts_cam[(i + 1) % n]
+        cur_in = _inside(cur)
+        nxt_in = _inside(nxt)
+        if cur_in:
+            out.append(cur)
+            if not nxt_in:
+                out.append(_intersect(cur, nxt))
+        elif nxt_in:
+            out.append(_intersect(cur, nxt))
+    return out
+
+
 def project_doorway_quad(
     portal: dict,
     *,
@@ -203,16 +239,16 @@ def project_doorway_quad(
     width: int,
     height: int,
     blender_cam: bool | None = None,
-    min_depth: float = 0.35,
-    max_depth: float = 8.0,
+    min_depth: float = 0.05,
+    max_depth: float = 14.0,
 ) -> list[tuple[float, float]] | None:
-    """Return 2D pixel polygon for a doorway quad, or None if not facing/visible."""
+    """Return clipped 2D pixel polygon for a doorway quad, or None if not in frame."""
     center = np.asarray(portal["center"], dtype=np.float64)
     normal = np.asarray(portal["normal"], dtype=np.float64)
     nlen = float(np.linalg.norm(normal)) or 1.0
     normal = normal / nlen
-    w = float(portal.get("width") or 1.0)
-    h = float(portal.get("height") or 2.1)
+    w = float(portal.get("width") or 0.95)
+    h = float(portal.get("height") or 2.05)
     # Tangent in XY perpendicular to normal.
     tx, ty = -float(normal[1]), float(normal[0])
     tlen = math.hypot(tx, ty) or 1.0
@@ -229,58 +265,46 @@ def project_doorway_quad(
     c2w = np.asarray(c2w, dtype=np.float64)
     if blender_cam is None:
         blender_cam = _infer_blender_cam(c2w)
-    # Camera forward.
-    if blender_cam:
-        forward = -c2w[:3, 2]
-    else:
-        forward = c2w[:3, 2]
+    forward = -c2w[:3, 2] if blender_cam else c2w[:3, 2]
     cam_pos = c2w[:3, 3]
     to_door = center - cam_pos
     dist = float(np.linalg.norm(to_door))
-    if dist < 1e-6 or dist > max_depth + w:
+    if dist < 1e-6 or dist > max_depth + max(w, h):
         return None
-    # Must look roughly toward the portal, and portal plane must face the camera.
-    view = float(np.dot(forward, to_door / dist))
-    if view < 0.45:
-        return None
-    # Face-on: doorway normal aligned with view axis (either side of the plane).
-    if abs(float(np.dot(normal, forward))) < 0.25:
+    # Skip strictly edge-on planes.
+    if abs(float(np.dot(normal, forward))) < 0.04:
         return None
 
-    pix = []
-    depths = []
     w2c = np.linalg.inv(c2w)
+    pts_cam = []
     for p in ordered:
         cam = w2c @ np.array([p[0], p[1], p[2], 1.0], dtype=np.float64)
-        if blender_cam:
-            x, y, z = float(cam[0]), float(cam[1]), float(cam[2])
-            if z >= -1e-4:
-                return None
-            u = fx * (x / -z) + cx
-            v = fy * (-y / -z) + cy  # Blender Y up → image Y down
-            depths.append(-z)
-        else:
-            x, y, z = float(cam[0]), float(cam[1]), float(cam[2])
-            if z <= 1e-4:
-                return None
-            u = fx * (x / z) + cx
-            v = fy * (y / z) + cy
-            depths.append(z)
-        pix.append((u, v))
-    # Depth band: ignore portals we are already inside of / far away.
-    dmin, dmax = float(min(depths)), float(max(depths))
-    if dmax < min_depth or dmin > max_depth:
+        pts_cam.append(cam[:3])
+
+    clipped = _clip_polygon_near_plane(pts_cam, near=max(0.05, float(min_depth)), blender_cam=blender_cam)
+    if len(clipped) < 3:
         return None
-    # Require solid overlap: center in-frame and ≥2 corners inside.
+
+    pix: list[tuple[float, float]] = []
+    depths: list[float] = []
+    for cam in clipped:
+        x, y, z = float(cam[0]), float(cam[1]), float(cam[2])
+        if blender_cam:
+            d = -z
+            u = fx * (x / d) + cx
+            v = fy * (-y / d) + cy
+        else:
+            d = z
+            u = fx * (x / d) + cx
+            v = fy * (y / d) + cy
+        depths.append(d)
+        pix.append((u, v))
+
+    if float(min(depths)) > max_depth:
+        return None
     us = [p[0] for p in pix]
     vs = [p[1] for p in pix]
-    if max(us) < 0 or min(us) > width - 1 or max(vs) < 0 or min(vs) > height - 1:
-        return None
-    cu, cv = float(sum(us) / 4.0), float(sum(vs) / 4.0)
-    if not (0.05 * width <= cu < 0.95 * width and 0.05 * height <= cv < 0.95 * height):
-        return None
-    in_corners = sum(1 for u, v in pix if 0 <= u < width and 0 <= v < height)
-    if in_corners < 2:
+    if max(us) < 0.0 or min(us) > float(width - 1) or max(vs) < 0.0 or min(vs) > float(height - 1):
         return None
     return pix
 

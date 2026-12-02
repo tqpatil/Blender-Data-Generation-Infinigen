@@ -83,6 +83,34 @@ def test_doorway_occlusion_full_partial_and_blocked():
     assert m_part[:, w // 2 :].any()
 
 
+def test_doorway_near_plane_clipping_keeps_partial_door():
+    # Camera right beside the doorway so one vertical edge is behind the near plane.
+    w, h = 160, 120
+    fx = fy = 120.0
+    cx, cy = 80.0, 60.0
+    c2w = np.array(
+        [
+            [0.0, 0.0, -1.0, 2.85],
+            [-1.0, 0.0, 0.0, -0.25],
+            [0.0, 1.0, 0.0, 1.05],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    # Angled portal where one corner is behind the camera near plane and the other is in front.
+    portal = {
+        "id": "0-1",
+        "center": [3.0, 0.0, 1.05],
+        "normal": [0.7071, 0.7071, 0.0],
+        "width": 1.2,
+        "height": 2.0,
+    }
+    poly = project_doorway_quad(
+        portal, c2w=c2w, fx=fx, fy=fy, cx=cx, cy=cy, width=w, height=h, blender_cam=True
+    )
+    assert poly is not None and len(poly) >= 3
+
+
 def test_save_doorway_masks_tensor_binary_thw(tmp_path: Path):
     arr = np.zeros((4, 16, 20), dtype=np.uint8)
     arr[1, 2:6, 3:9] = 255

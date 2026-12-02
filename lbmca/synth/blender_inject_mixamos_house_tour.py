@@ -1432,6 +1432,38 @@ def main():
         # Keep the large trajectory out of persisted actor metadata.
         actor_root_xy = validation.pop("root_xy")
 
+        # Time-aligned frustum + unobstructed LOS visibility across the clip.
+        time_vis_frames = 0
+        try:
+            cam_obj = bpy.context.scene.camera or next(
+                (o for o in bpy.data.objects if o.type == "CAMERA"), None
+            )
+            if cam_obj is not None and actor_root_xy:
+                vis_step = 4
+                for fi in range(0, min(n_out, len(actor_root_xy)), vis_step):
+                    bpy.context.scene.frame_set(f_start + fi)
+                    bpy.context.view_layer.update()
+                    cpos = cam_obj.matrix_world.translation
+                    cfwd = -(cam_obj.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+                    ax, ay = actor_root_xy[fi]
+                    tgt = Vector((float(ax), float(ay), float(floor_z) + 1.1))
+                    delta = tgt - cpos
+                    dist = float(delta.length)
+                    if dist < 0.55 or dist > 8.0:
+                        continue
+                    vdir = delta / dist
+                    if float(cfwd.dot(vdir)) < 0.45:
+                        continue
+                    if static_obstacle_bvh is not None:
+                        hit_loc, _hn, _hi, _hd = static_obstacle_bvh.ray_cast(
+                            cpos, vdir, max(0.05, dist - 0.30)
+                        )
+                        if hit_loc is not None:
+                            continue
+                    time_vis_frames += vis_step
+        except Exception:
+            time_vis_frames = 0
+
         used_xy.append((sx, sy))
         room_placed[room_id] = int(room_placed.get(room_id, 0)) + 1
         placed.append(
@@ -1453,6 +1485,8 @@ def main():
                 "open_m": round(float(open_m), 3),
                 "visibility": cand.get("visibility"),
                 "visibility_score": round(float(cand.get("visibility_score", 0.0)), 4),
+                "time_aligned_visible_frames": int(time_vis_frames),
+                "walker_visible_frames": int(time_vis_frames) if role == "walker" else None,
                 "anim": anim_name,
                 "loco": loco_path.stem if (did_walk and loco_path) else None,
                 "yaw": yaw,

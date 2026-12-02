@@ -32,10 +32,57 @@ def _parse(argv=None):
     ap.add_argument("--out-overlay-dir", required=True)
     ap.add_argument("--out-tensor", required=True)
     ap.add_argument("--meta-out", default="")
-    ap.add_argument("--stride", type=int, default=2)
-    ap.add_argument("--depth-eps", type=float, default=0.10)
+    ap.add_argument("--stride", type=int, default=1)
+    ap.add_argument("--depth-eps", type=float, default=0.04)
     ap.add_argument("--alpha", type=float, default=0.38)
     return ap.parse_args(argv)
+
+
+def _measure_portal_opening(scene, depsgraph, portal: dict) -> dict:
+    """Raycast along +-tangent and +-Z from doorway center to fit exact Inf2 opening."""
+    from mathutils import Vector
+
+    out = dict(portal)
+    cx, cy, cz = [float(v) for v in portal["center"]]
+    nx, ny, _nz = [float(v) for v in portal["normal"]]
+    nlen = (nx * nx + ny * ny) ** 0.5 or 1.0
+    nx, ny = nx / nlen, ny / nlen
+    tx, ty = -ny, nx
+
+    def _cast(origin_xyz, dir_xyz, max_d: float) -> float | None:
+        hit, loc, _norm, _fidx, _obj, _mat = scene.ray_cast(
+            depsgraph,
+            Vector(origin_xyz),
+            Vector(dir_xyz),
+            distance=float(max_d),
+        )
+        if not hit:
+            return None
+        return float((loc - Vector(origin_xyz)).length)
+
+    # Probe at mid-height (~1.0m above floor) for left/right jambs.
+    probe_z = max(0.6, min(1.4, cz))
+    origin = (cx, cy, probe_z)
+    d_pos = _cast(origin, (tx, ty, 0.0), 1.8)
+    d_neg = _cast(origin, (-tx, -ty, 0.0), 1.8)
+    if d_pos is not None and d_neg is not None and 0.55 <= (d_pos + d_neg) <= 2.4:
+        shift = 0.5 * (d_pos - d_neg)
+        cx = cx + shift * tx
+        cy = cy + shift * ty
+        out["width"] = float(d_pos + d_neg)
+
+    # Probe floor (-Z) and lintel (+Z) from refined XY.
+    origin2 = (cx, cy, probe_z)
+    d_down = _cast(origin2, (0.0, 0.0, -1.0), 1.8)
+    d_up = _cast(origin2, (0.0, 0.0, 1.0), 2.2)
+    z_bot = (probe_z - d_down) if d_down is not None else 0.0
+    z_top = (probe_z + d_up) if d_up is not None else (z_bot + float(out.get("height") or 2.05))
+    h_meas = z_top - z_bot
+    if 1.6 <= h_meas <= 2.8:
+        cz = 0.5 * (z_bot + z_top)
+        out["height"] = float(h_meas)
+    out["center"] = [float(cx), float(cy), float(cz)]
+    return out
 
 
 def _blender_intrinsics(cam, width: int, height: int) -> tuple[float, float, float, float]:
@@ -91,10 +138,24 @@ def main(argv=None):
     scene.camera = cam
 
     # Hide any doorway proxy meshes so they don't self-occlude raycasts.
+    hidden_actors = []
     for obj in bpy.data.objects:
         if obj.name.startswith("LB_doorway_"):
             obj.hide_viewport = True
             obj.hide_render = True
+        elif obj.name.startswith("mixamo_"):
+            hidden_actors.append((obj, obj.hide_viewport))
+            obj.hide_viewport = True
+
+    # Fit each doorway portal to the exact wall opening before re-enabling Mixamo actors.
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    struct_deps = bpy.context.evaluated_depsgraph_get()
+    portals = [_measure_portal_opening(scene, struct_deps, p) for p in portals]
+
+    for obj, prev_hide in hidden_actors:
+        obj.hide_viewport = prev_hide
+    bpy.context.view_layer.update()
 
     first_im = Image.open(frames[0]).convert("RGB")
     w, h = first_im.size
