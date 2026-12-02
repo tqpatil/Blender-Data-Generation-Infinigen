@@ -556,7 +556,6 @@ def _find_wander_path(
     """
     target_m = max(8.0, 1.05 * float(walk_speed) * (float(n_out) / max(fps, 1e-3)))
     legs: list[tuple[float, float, float, float, float]] = []
-    cx, cy = float(sx), float(sy)
     total = 0.0
     prev_dir = None
     block_xy = list(used_xy)
@@ -565,20 +564,110 @@ def _find_wander_path(
         open_waypoints.append((float(prefer_xy[0]), float(prefer_xy[1])))
     for wp in interior_waypoints or []:
         open_waypoints.append((float(wp[0]), float(wp[1])))
+    # Deduplicate nearby waypoints.
+    uniq_wps: list[tuple[float, float]] = []
+    for wx, wy in open_waypoints:
+        if any(math.hypot(wx - px, wy - py) < 0.55 for px, py in uniq_wps):
+            continue
+        uniq_wps.append((wx, wy))
+    open_waypoints = uniq_wps
 
-    for _ in range(max(4, int(max_legs))):
-        chord = None
-        # Prefer directed hops to known open interior waypoints first.
-        wp_order = list(open_waypoints)
-        rng.shuffle(wp_order)
-        for tx, ty in wp_order[:8]:
-            if math.hypot(tx - cx, ty - cy) < 0.85:
-                continue
-            if not _chord_clear(
-                cx,
-                cy,
-                tx,
-                ty,
+    # Start from the nearest open waypoint (or spawn) so we never begin in a dead-end.
+    cx, cy = float(sx), float(sy)
+    if open_waypoints:
+        open_waypoints.sort(key=lambda p: math.hypot(p[0] - sx, p[1] - sy))
+        start = open_waypoints[0]
+        if math.hypot(start[0] - sx, start[1] - sy) > 0.35:
+            if _chord_clear(
+                sx,
+                sy,
+                start[0],
+                start[1],
+                float(z_hit),
+                traj=traj,
+                min_d=min_d,
+                max_d=max_d,
+                used_xy=block_xy,
+                clearance_ok=clearance_ok,
+                segment_clear=segment_clear,
+                floor_hit_ok=floor_hit_ok,
+                radius=radius,
+                min_wall_clearance_fn=min_wall_clearance_fn,
+                require_forward_headroom=False,
+            ) or (
+                clearance_ok(start[0], start[1], float(z_hit), radius=radius)
+                and floor_hit_ok(start[0], start[1], float(z_hit)) is not None
+            ):
+                # Relocate start into open space (first hop may be short).
+                wm0 = max(0.65, math.hypot(start[0] - sx, start[1] - sy))
+                if wm0 >= 0.65 and _chord_clear(
+                    sx,
+                    sy,
+                    start[0],
+                    start[1],
+                    float(z_hit),
+                    traj=traj,
+                    min_d=min_d,
+                    max_d=max_d,
+                    used_xy=block_xy,
+                    clearance_ok=clearance_ok,
+                    segment_clear=segment_clear,
+                    floor_hit_ok=floor_hit_ok,
+                    radius=radius,
+                    min_wall_clearance_fn=min_wall_clearance_fn,
+                ):
+                    legs.append((sx, sy, start[0], start[1], wm0))
+                    total += wm0
+                cx, cy = float(start[0]), float(start[1])
+
+    # Build a clear cycle among open waypoints (preferred open-space patrol).
+    if len(open_waypoints) >= 2:
+        # Greedy TSP-like cycle from current position through open waypoints.
+        remaining = [p for p in open_waypoints if math.hypot(p[0] - cx, p[1] - cy) > 0.45]
+        rng.shuffle(remaining)
+        tour: list[tuple[float, float]] = []
+        cur = (cx, cy)
+        while remaining and len(tour) < 8:
+            best = None
+            best_d = 1e9
+            for p in remaining:
+                d = math.hypot(p[0] - cur[0], p[1] - cur[1])
+                if d < 0.85 or d > 8.5:
+                    continue
+                if not _chord_clear(
+                    cur[0],
+                    cur[1],
+                    p[0],
+                    p[1],
+                    float(z_hit),
+                    traj=traj,
+                    min_d=min_d,
+                    max_d=max_d,
+                    used_xy=block_xy,
+                    clearance_ok=clearance_ok,
+                    segment_clear=segment_clear,
+                    floor_hit_ok=floor_hit_ok,
+                    radius=radius,
+                    min_wall_clearance_fn=min_wall_clearance_fn,
+                ):
+                    continue
+                if d < best_d:
+                    best_d = d
+                    best = p
+            if best is None:
+                break
+            tour.append(best)
+            remaining = [p for p in remaining if p != best]
+            cur = best
+        # Cycle the tour until target_m.
+        if len(tour) >= 2:
+            route = [ (cx, cy) ] + tour
+            # Close loop back to first tour point when possible.
+            if _chord_clear(
+                tour[-1][0],
+                tour[-1][1],
+                tour[0][0],
+                tour[0][1],
                 float(z_hit),
                 traj=traj,
                 min_d=min_d,
@@ -590,95 +679,78 @@ def _find_wander_path(
                 radius=radius,
                 min_wall_clearance_fn=min_wall_clearance_fn,
             ):
-                continue
-            dx, dy = tx - cx, ty - cy
-            dn = max(math.hypot(dx, dy), 1e-6)
-            direction = (dx / dn, dy / dn)
-            if prev_dir is not None and (
-                prev_dir[0] * direction[0] + prev_dir[1] * direction[1] < -0.75
-            ):
-                continue
-            open_m = (
-                float(min_wall_clearance_fn(tx, ty, float(z_hit)))
-                if min_wall_clearance_fn is not None
-                else 1.0
-            )
-            chord = (tx, ty, dn, open_m)
-            prev_dir = direction
-            break
-        if chord is None:
-            for _attempt in range(8):
-                cand = _find_safe_chord(
-                    cx,
-                    cy,
+                route = route + [tour[0]]
+            idx = 0
+            while total < target_m and len(legs) < max(max_legs * 2, 48):
+                a = route[idx % len(route)]
+                b = route[(idx + 1) % len(route)]
+                idx += 1
+                wm = math.hypot(b[0] - a[0], b[1] - a[1])
+                if wm < 0.65:
+                    continue
+                if not _chord_clear(
+                    a[0],
+                    a[1],
+                    b[0],
+                    b[1],
                     float(z_hit),
                     traj=traj,
                     min_d=min_d,
                     max_d=max_d,
                     used_xy=block_xy,
-                    rng=rng,
                     clearance_ok=clearance_ok,
                     segment_clear=segment_clear,
                     floor_hit_ok=floor_hit_ok,
                     radius=radius,
-                    tries=30,
                     min_wall_clearance_fn=min_wall_clearance_fn,
-                    prefer_xy=prefer_xy,
-                )
-                if cand is None:
+                ):
                     continue
-                tx, ty, wm, _open = cand
-                dx, dy = tx - cx, ty - cy
-                dn = max(math.hypot(dx, dy), 1e-6)
-                direction = (dx / dn, dy / dn)
-                if prev_dir is not None:
-                    dot = prev_dir[0] * direction[0] + prev_dir[1] * direction[1]
-                    if dot < -0.75:
-                        continue
-                chord = cand
-                prev_dir = direction
-                break
+                legs.append((a[0], a[1], b[0], b[1], float(wm)))
+                total += float(wm)
+                cx, cy = float(b[0]), float(b[1])
+                prev_dir = ((b[0] - a[0]) / wm, (b[1] - a[1]) / wm)
+
+    for _ in range(max(4, int(max_legs))):
+        if total >= target_m:
+            break
+        chord = None
+        for _attempt in range(8):
+            cand = _find_safe_chord(
+                cx,
+                cy,
+                float(z_hit),
+                traj=traj,
+                min_d=min_d,
+                max_d=max_d,
+                used_xy=block_xy,
+                rng=rng,
+                clearance_ok=clearance_ok,
+                segment_clear=segment_clear,
+                floor_hit_ok=floor_hit_ok,
+                radius=radius,
+                tries=30,
+                min_wall_clearance_fn=min_wall_clearance_fn,
+                prefer_xy=prefer_xy,
+            )
+            if cand is None:
+                continue
+            tx, ty, wm, _open = cand
+            dx, dy = tx - cx, ty - cy
+            dn = max(math.hypot(dx, dy), 1e-6)
+            direction = (dx / dn, dy / dn)
+            if prev_dir is not None:
+                dot = prev_dir[0] * direction[0] + prev_dir[1] * direction[1]
+                if dot < -0.75:
+                    continue
+            chord = cand
+            prev_dir = direction
+            break
         if chord is None:
             break
         tx, ty, wm, _open = chord
         legs.append((cx, cy, float(tx), float(ty), float(wm)))
         total += float(wm)
         cx, cy = float(tx), float(ty)
-        if total >= target_m:
-            break
-
-    # Prefer cycling among open interior waypoints instead of wall-facing ping-pong.
-    if legs and total >= 1.2 and total < target_m and len(open_waypoints) >= 2:
-        wps = list(open_waypoints)
-        rng.shuffle(wps)
-        wp_i = 0
-        while total < target_m and len(legs) < max(max_legs * 2, 48):
-            tx, ty = wps[wp_i % len(wps)]
-            wp_i += 1
-            if math.hypot(tx - cx, ty - cy) < 0.75:
-                continue
-            if not _chord_clear(
-                cx,
-                cy,
-                tx,
-                ty,
-                float(z_hit),
-                traj=traj,
-                min_d=min_d,
-                max_d=max_d,
-                used_xy=block_xy,
-                clearance_ok=clearance_ok,
-                segment_clear=segment_clear,
-                floor_hit_ok=floor_hit_ok,
-                radius=radius,
-                min_wall_clearance_fn=min_wall_clearance_fn,
-            ):
-                continue
-            wm = math.hypot(tx - cx, ty - cy)
-            legs.append((cx, cy, float(tx), float(ty), float(wm)))
-            total += float(wm)
-            prev_dir = ((tx - cx) / max(wm, 1e-6), (ty - cy) / max(wm, 1e-6))
-            cx, cy = float(tx), float(ty)
 
     # Only reverse a validated leg when the reverse direction still has open headroom.
     if legs and total >= 1.2 and total < target_m:
@@ -717,8 +789,8 @@ def _find_wander_path(
                 break
             reverse_phase = not reverse_phase
 
-    # Accept partial open routes (>=5m or >=45% of target) and hold at an open endpoint.
-    min_accept = min(target_m, max(5.0, 0.45 * target_m))
+    # Accept partial open routes (>=3.5m or >=35% of target) and hold facing open space.
+    min_accept = min(target_m, max(3.5, 0.35 * target_m))
     if not legs or total < min_accept:
         return None
     return legs, total
