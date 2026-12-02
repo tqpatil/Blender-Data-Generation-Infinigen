@@ -783,7 +783,6 @@ def indoor_gen_only_worker(
         max_rooms=max_rooms,
         n_cpu=GEN_CPU_DEFAULT,
         tag_prefix="batch16",
-        timeout_sec=GEN_TIMEOUT_BATCH_SEC,
     )
 
 
