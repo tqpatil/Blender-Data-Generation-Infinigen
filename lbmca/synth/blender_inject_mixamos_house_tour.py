@@ -365,9 +365,10 @@ def _chord_clear(
     if dist < 0.65 or dist > 8.5:
         return False
     d_end = _dist_to_polyline(tx, ty, traj)
-    cam_clear = max(1.05, float(radius) + 0.35)
-    # Stay off the camera corridor at endpoint and across the full chord.
-    if d_end < cam_clear or d_end > max_d + 3.2:
+    # Keep off the camera path, but leave room for open interior lanes in
+    # small orbit rooms (room centers are often inside the camera ring).
+    cam_clear = max(0.90, float(radius) + 0.20)
+    if d_end < cam_clear or d_end > max_d + 4.0:
         return False
     if any(math.hypot(tx - px, ty - py) < 1.15 for px, py in used_xy):
         return False
@@ -1390,21 +1391,29 @@ def main():
                 prefer_xy = None
                 interior_wps: list[tuple[float, float]] = []
                 if room_rec is not None:
+                    scored_wps: list[tuple[float, float, float, float]] = []
                     c = room_rec.get("center") or [sx, sy, 0.0]
-                    prefer_xy = (float(c[0]), float(c[1]))
+                    cand_xy = [(float(c[0]), float(c[1]))]
                     for sample in sample_room_interior_points(
-                        [room_rec], rng=rng, n_per_room=12, margin=0.40
+                        [room_rec], rng=rng, n_per_room=20, margin=0.35
                     ):
-                        wx, wy = float(sample["x"]), float(sample["y"])
-                        if min_wall_clearance(wx, wy, float(z_hit)) < max(
-                            0.55, planning_radius * 0.75
-                        ):
+                        cand_xy.append((float(sample["x"]), float(sample["y"])))
+                    for wx, wy in cand_xy:
+                        d_cam = _dist_to_polyline(wx, wy, traj)
+                        if d_cam < 0.90:
+                            continue
+                        open_wp = float(min_wall_clearance(wx, wy, float(z_hit)))
+                        if open_wp < max(0.55, planning_radius * 0.75):
                             continue
                         if not _clearance_ok(
                             wx, wy, float(z_hit), radius=max(0.48, planning_radius * 0.75)
                         ):
                             continue
-                        interior_wps.append((wx, wy))
+                        scored_wps.append((open_wp, d_cam, wx, wy))
+                    scored_wps.sort(key=lambda t: (t[0], t[1]), reverse=True)
+                    interior_wps = [(wx, wy) for _o, _d, wx, wy in scored_wps[:12]]
+                    if scored_wps:
+                        prefer_xy = (scored_wps[0][2], scored_wps[0][3])
                 path = _find_wander_path(
                     sx,
                     sy,
