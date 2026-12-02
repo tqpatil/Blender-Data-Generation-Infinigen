@@ -5208,6 +5208,33 @@ def main():
             actor_states, actor_timing = _precompute_actor_states(
                 placed, actor_tracks, frames, float(args.fps)
             )
+            # Planner only sees spawn AABBs. Full walk tracks still drive render.
+            # Moving walk colliders were starving new layouts (actor_clearance).
+            spawn_tracks = []
+            for p, tr in zip(placed, actor_tracks):
+                xy0 = list(tr["xy"][0]) if tr and tr.get("xy") else list(p["xy"])
+                yaw0 = (
+                    float(tr["yaw"][0])
+                    if tr and tr.get("yaw")
+                    else float(p.get("yaw") or 0.0)
+                )
+                spawn_tracks.append(
+                    {
+                        "room_i": int(p["room_i"]),
+                        "xy": [xy0 for _ in range(frames)],
+                        "yaw": [yaw0 for _ in range(frames)],
+                        "z": float(p["z"]),
+                        "mode": ["emote"] * frames,
+                    }
+                )
+            planner_actor_states, _ = _precompute_actor_states(
+                placed, spawn_tracks, frames, float(args.fps)
+            )
+            print(
+                "[place] planner uses spawn-only actor colliders "
+                "(render still uses full walk tracks)",
+                flush=True,
+            )
             if not args.place_only:
                 (
                     poses,
@@ -5220,7 +5247,7 @@ def main():
                     tour_order=tour_order,
                     portals=portals,
                     placed=placed,
-                    actor_states=actor_states,
+                    actor_states=planner_actor_states,
                     frames=frames,
                     fps=float(args.fps),
                     seed=int(args.seed),
