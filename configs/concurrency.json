@@ -1,0 +1,11 @@
+{
+  "_readme": "Modal Inf1 datagen concurrency (mirrors Inf1 gin intent).",
+  "cpu_per_scene": 4,
+  "num_concurrent": 16,
+  "cpus_per_instance": 64,
+  "jobs_per_gpu": 1,
+  "gen_timeout_indoor_min": 110,
+  "gen_timeout_batch_min": 80,
+  "gen_timeout_terrain_min": 80,
+  "wandb_project": "blender-infinigen-datagen"
+}

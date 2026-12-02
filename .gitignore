@@ -1,0 +1,72 @@
+# Secrets / env
+.env
+.env.*
+!.env.example
+
+# Python
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Outputs & heavy assets
+outputs/
+data/
+*.blend
+*.blend1
+*.mp4
+*.png
+*.jpg
+*.exr
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.tar
+*.tar.xz
+*.zip
+
+# Mixamo binaries (bring-your-own; keep catalog/docs)
+models/mixamo/**/*.fbx
+models/infinigen/
+.venv_modal/
+.venv_indoors*/
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Modal / caches
+.modal/
+hf_cache/
+torch_hub/
+cache/
+checkpoints/
+
+# World-from-Motion / Cosmos / unrelated trees (out of scope)
+World-from-Motion/
+TokenGS/
+mlp-splatting/
+brev_backup/
+_diag_10basic/
+samples/
+assets/
+docs/
+scripts/
+run_*.py
+*.ipynb
+requirements.txt
+models/*
+!models/mixamo/
+!models/mixamo/README.md
+models/mixamo/realistic/**
+!models/mixamo/realistic/.gitkeep
+# Keep Modal Inf1 house entrypoint; ignore other Modal apps at add-time via pathspec
+modal/__pycache__/

@@ -1,0 +1,77 @@
+{
+  "_readme": "Mixamo actor relocation. Prefer --actor-locomotion auto (catalog root-motion speed). Speeds project hips travel along collision-safe paths; bone locs stay muted in Blender.",
+  "default_preset": "auto",
+  "presets": {
+    "legacy": {
+      "label": "Old default (often looks floaty / skating)",
+      "walk_speed_mps": 0.55,
+      "emote_frames": [28, 48],
+      "walk_frames": [14, 30],
+      "min_walk_m": 0.85,
+      "max_walk_m": 3.2,
+      "brake_frames": 8
+    },
+    "stroll": {
+      "label": "Slow indoor stroll",
+      "walk_speed_mps": 0.75,
+      "emote_frames": [32, 56],
+      "walk_frames": [16, 36],
+      "min_walk_m": 0.70,
+      "max_walk_m": 2.8,
+      "brake_frames": 10,
+      "loco_fbx": "Walking.fbx"
+    },
+    "casual": {
+      "label": "In-place Walking gait ~1.15 m/s (avoids skate until root-motion measured)",
+      "walk_speed_mps": 1.15,
+      "emote_frames": [28, 48],
+      "walk_frames": [12, 36],
+      "min_walk_m": 0.85,
+      "max_walk_m": 3.2,
+      "brake_frames": 10,
+      "loco_fbx": "Walking.fbx",
+      "loco_clip_id": "walking"
+    },
+    "brisk": {
+      "label": "Brisk in-place walk",
+      "walk_speed_mps": 1.25,
+      "emote_frames": [24, 40],
+      "walk_frames": [10, 28],
+      "min_walk_m": 0.90,
+      "max_walk_m": 3.5,
+      "brake_frames": 10,
+      "loco_fbx": "Walking.fbx"
+    },
+    "jog": {
+      "label": "Jog ~2.8 m/s — needs Jogging.fbx root motion",
+      "walk_speed_mps": 2.8,
+      "emote_frames": [20, 36],
+      "walk_frames": [8, 24],
+      "min_walk_m": 1.0,
+      "max_walk_m": 4.0,
+      "brake_frames": 12,
+      "loco_fbx": "Jogging.fbx",
+      "loco_clip_id": "jogging"
+    },
+    "run": {
+      "label": "Run ~3.1 m/s — needs Running.fbx root motion",
+      "walk_speed_mps": 3.1,
+      "emote_frames": [18, 32],
+      "walk_frames": [8, 22],
+      "min_walk_m": 1.2,
+      "max_walk_m": 4.5,
+      "brake_frames": 12,
+      "loco_fbx": "Running.fbx",
+      "loco_clip_id": "running"
+    },
+    "auto": {
+      "label": "Random on-disk locomotion clip @ measured/prior speed",
+      "walk_speed_mps": 1.15,
+      "emote_frames": [28, 48],
+      "walk_frames": [12, 36],
+      "min_walk_m": 0.85,
+      "max_walk_m": 3.5,
+      "brake_frames": 10
+    }
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "_readme": "Mixamo clip catalog for Inf1 actors. Locomotion clips should be downloaded with Root Motion (In Place UNCHECKED). Speeds: measured wins; priors from community hip-travel notes (animsmith ~1.8 walk; nanoMMO ~3.1 run; AssetLoom jog ~2.8).",
+  "speed_sources": {
+    "animsmith_mixamo_walking": {
+      "url": "https://github.com/mmannerm/animsmith/blob/main/examples/mixamo.animsmith.toml",
+      "note": "speed_mps = 1.8 for Mixamo Walking"
+    },
+    "nanommo_ep007": {
+      "url": "https://nanommo.nenuadrian.com/ep007-characters/",
+      "note": "Measured Mixamo hips: walk ~1.8 m/s, run ~3.1 m/s"
+    },
+    "assetloom_locomotion_pack": {
+      "url": "https://assetloom.io/assets/locomotion-animation-pack",
+      "note": "Reference pack (not Mixamo): walk brisk 1.8, jog 2.8, run 4.0"
+    }
+  },
+  "clips": [
+    {
+      "id": "walking",
+      "fbx": "Walking.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.15,
+      "measured_speed_mps": null,
+      "inplace_likely": true,
+      "source": "Mixamo Walking — if In Place, ~1.1–1.2 m/s avoids skate; root-motion measure overrides"
+    },
+    {
+      "id": "ybot_walking",
+      "fbx": "YBot_Walking.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 1.15,
+      "measured_speed_mps": null,
+      "inplace_likely": true,
+      "source": "Mixamo Y Bot walking"
+    },
+    {
+      "id": "jogging",
+      "fbx": "Jogging.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 2.8,
+      "measured_speed_mps": null,
+      "source": "Mixamo Jogging — download with In Place unchecked"
+    },
+    {
+      "id": "running",
+      "fbx": "Running.fbx",
+      "class": "locomotion",
+      "loopable": true,
+      "prior_speed_mps": 3.1,
+      "measured_speed_mps": null,
+      "source": "Mixamo Running — download with In Place unchecked"
+    },
+    {
+      "id": "breathing_idle",
+      "fbx": "emotes/Breathing Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo emote"
+    },
+    {
+      "id": "happy_idle",
+      "fbx": "emotes/Happy Idle.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo emote"
+    },
+    {
+      "id": "looking",
+      "fbx": "emotes/Looking.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo emote"
+    },
+    {
+      "id": "look_around",
+      "fbx": "emotes/Look Around.fbx",
+      "class": "stationary",
+      "loopable": true,
+      "prior_speed_mps": 0.0,
+      "measured_speed_mps": 0.0,
+      "source": "Mixamo emote"
+    }
+  ]
+}
