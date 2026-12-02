@@ -67,6 +67,12 @@ separate Empty, final NLA poses are grounded and checked frame-by-frame against
 the evaluated scene BVH, and unsafe walkers fall back to emoters. Frame-zero NLA
 starts at full influence, so actors never fade in from a T-pose.
 
+On `room-orbit-actor-distribution`, the camera still uses the obstacle-aware tour
+planner but inserts a per-room orbit (or longest safe arc) before each doorway
+handoff. Each visited room independently samples a uniform `0..6` actor quota;
+placement remains validation-limited and ranks candidates by camera-frustum
+visibility so actors stay on-screen as long as possible.
+
 ### Resumable 10k+ house-tour batches
 
 The batch controller processes one scene at a time (maximum **8 A10s**), writes
@@ -75,9 +81,9 @@ one JSONL result per item, and resumes completed indexes after interruption:
 ```bash
 modal run --detach modal/modal_synth_infinigen_house_tour.py \
   --batch-count 10000 --batch-start-seed 20261206 \
-  --batch-name validated72_10k \
+  --batch-name roomorbit72_10k \
   --room-count 6 --frames 720 --samples 72 --fps 24 \
-  --shards 8 --max-actors 6
+  --shards 8 --max-actors 36 --max-per-room 6
 ```
 
 Re-run the same command after a 24-hour controller timeout; successful items are

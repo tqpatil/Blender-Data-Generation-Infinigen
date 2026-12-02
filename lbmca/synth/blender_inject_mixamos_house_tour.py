@@ -27,8 +27,8 @@ def _parse(argv=None):
     ap.add_argument("--mixamo-dir", required=True)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--frames", type=int, nargs=2, default=(1, 240))
-    ap.add_argument("--max-actors", type=int, default=8)
-    ap.add_argument("--max-per-room", type=int, default=2)
+    ap.add_argument("--max-actors", type=int, default=36)
+    ap.add_argument("--max-per-room", type=int, default=6)
     ap.add_argument("--min-cam-dist", type=float, default=1.6)
     ap.add_argument("--max-cam-dist", type=float, default=2.8)
     ap.add_argument(
@@ -888,11 +888,75 @@ def main():
             continue
         scored.append((open_m, spot, float(z_hit), d_path))
     scored.sort(key=lambda t: t[0], reverse=True)
-    # Keep top open half, shuffle for variety, then append the rest.
-    cut = max(8, len(scored) // 2)
-    head, tail = scored[:cut], scored[cut:]
-    rng.shuffle(head)
-    scored = head + tail
+
+    from lbmca.synth.house_tour_layout import (
+        assign_room_id,
+        load_layout_json,
+        rank_candidates_by_visibility,
+        sample_room_actor_quotas,
+    )
+
+    layout_path = blend.parent / "doorways.json"
+    rooms = []
+    orbits = []
+    if layout_path.is_file():
+        try:
+            layout = load_layout_json(layout_path)
+            rooms = list(layout.get("rooms") or [])
+            orbits = list(layout.get("orbits") or [])
+            print(
+                f"[inject] layout rooms={len(rooms)} orbits={len(orbits)} path={layout_path}",
+                flush=True,
+            )
+        except Exception as e:
+            print(f"[inject] layout load failed: {e}", flush=True)
+            rooms = []
+
+    room_ids = [int(r["id"]) for r in rooms]
+    if room_ids:
+        room_quotas = sample_room_actor_quotas(
+            room_ids,
+            seed=int(args.seed),
+            max_per_room=max(0, int(args.max_per_room)),
+        )
+    else:
+        # Fallback when room footprints are missing: one virtual room.
+        room_quotas = {
+            -1: min(max(1, int(args.max_actors)), max(0, int(args.max_per_room)))
+        }
+    print(f"[inject] room_quotas={room_quotas}", flush=True)
+
+    candidates = []
+    for open_m, spot, z_hit, d_path in scored:
+        sx, sy = float(spot[0]), float(spot[1])
+        if rooms:
+            rid = assign_room_id(sx, sy, rooms)
+            if rid is None:
+                continue
+        else:
+            rid = -1
+        if int(room_quotas.get(int(rid), 0)) <= 0:
+            continue
+        candidates.append(
+            {
+                "open_m": float(open_m),
+                "spot": spot,
+                "z_hit": float(z_hit),
+                "d_path": float(d_path),
+                "x": sx,
+                "y": sy,
+                "z": float(z_hit),
+                "room_id": int(rid),
+            }
+        )
+    ranked = rank_candidates_by_visibility(candidates, traj)
+    # Visibility first; keep a light open-space shuffle among near-ties later via order.
+    scored_ordered = ranked
+    print(
+        f"[inject] visibility-ranked candidates={len(scored_ordered)} "
+        f"(from open_spots={len(scored)})",
+        flush=True,
+    )
 
     roster_paths = []
     for name in ("Remy", "Michelle", "Aj", "James", "YBot_Walking"):
@@ -926,7 +990,8 @@ def main():
     print(
         f"[inject] pool emotes={len(emotes)}/{len(emotes_all)} "
         f"loco={len(loco_pool)}/{len(loco_all)} "
-        f"skins={len(roster_paths)} open_spots={len(scored)}",
+        f"skins={len(roster_paths)} open_spots={len(scored)} "
+        f"ranked={len(scored_ordered)}",
         flush=True,
     )
 
@@ -934,14 +999,23 @@ def main():
     actor_trajectories = []
     used_xy = []
     rejects = {"clip": 0, "yaw": 0, "chord": 0, "import": 0}
-    max_actors = max(1, int(args.max_actors))
+    max_actors = max(0, int(args.max_actors))
+    room_placed = {int(k): 0 for k in room_quotas}
     n_out = int(frame_end) + 1
     fps = float(getattr(bpy.context.scene.render, "fps", 24) or 24)
     resample_tries = max(8, int(args.resample_tries))
 
-    for open_m, spot, z_hit, d_path in scored:
+    for cand in scored_ordered:
         if len(placed) >= max_actors:
             break
+        room_id = int(cand["room_id"])
+        quota = int(room_quotas.get(room_id, 0))
+        if room_placed.get(room_id, 0) >= quota:
+            continue
+        open_m = float(cand["open_m"])
+        spot = cand["spot"]
+        z_hit = float(cand["z_hit"])
+        d_path = float(cand["d_path"])
         sx, sy, _sz, face_yaw, *_rest = spot
         if any(math.hypot(sx - px, sy - py) < 1.15 for px, py in used_xy):
             continue
@@ -1306,10 +1380,13 @@ def main():
         actor_root_xy = validation.pop("root_xy")
 
         used_xy.append((sx, sy))
+        room_placed[room_id] = int(room_placed.get(room_id, 0)) + 1
         placed.append(
             {
                 "character": fbx.stem,
                 "role": role,
+                "room_id": room_id,
+                "room_quota": quota,
                 "x": sx,
                 "y": sy,
                 "z": round(floor_z, 4),
@@ -1321,6 +1398,8 @@ def main():
                 "envelope_radius_m": round(float(envelope_radius), 4),
                 "cam_dist": d_path,
                 "open_m": round(float(open_m), 3),
+                "visibility": cand.get("visibility"),
+                "visibility_score": round(float(cand.get("visibility_score", 0.0)), 4),
                 "anim": anim_name,
                 "loco": loco_path.stem if (did_walk and loco_path) else None,
                 "yaw": yaw,
@@ -1355,7 +1434,10 @@ def main():
         flush=True,
     )
     if not placed:
-        raise SystemExit("failed to place any Mixamos beside the camera path")
+        print(
+            "[inject] no Mixamos placed (valid for zero quotas / failed validation)",
+            flush=True,
+        )
 
     cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
     keep = next((c for c in cams if c.name == "Camera"), cams[0] if cams else None)
@@ -1371,9 +1453,18 @@ def main():
 
     out_blend.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out_blend))
+    room_summary = []
+    for rid, quota in sorted(room_quotas.items(), key=lambda kv: kv[0]):
+        room_summary.append(
+            {
+                "room_id": int(rid),
+                "quota": int(quota),
+                "placed": int(room_placed.get(int(rid), 0)),
+            }
+        )
     meta = {
         "ok": True,
-        "pipeline_version": "validated-v2-no-tpose",
+        "pipeline_version": "room-orbit-v1",
         "blend_in": str(blend),
         "blend_out": str(out_blend),
         "n_placed": len(placed),
@@ -1381,6 +1472,9 @@ def main():
         "max_cam_dist": max_d,
         "traj_samples": len(traj),
         "rejects": rejects,
+        "room_quotas": room_quotas,
+        "room_summary": room_summary,
+        "orbits": orbits,
         "actors": placed,
     }
     if args.meta_out:

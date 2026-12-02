@@ -12,6 +12,38 @@ import numpy as np
 DOORWAY_PASS_INDEX_BASE = 100
 
 
+def room_records_from_rooms(rooms) -> list[dict]:
+    """Serialize stable room bounds used by camera and actor planning."""
+    import procfunc as pf
+
+    records: list[dict] = []
+    selected = {int(room.room_index) for room in rooms}
+    for visit_index, room in enumerate(rooms):
+        lo, hi = pf.ops.attr.bbox_min_max(room.floor, global_coords=True)
+        room_id = int(room.room_index)
+        records.append(
+            {
+                "id": room_id,
+                "visit_index": int(visit_index),
+                "bounds_xy": [
+                    [float(lo[0]), float(lo[1])],
+                    [float(hi[0]), float(hi[1])],
+                ],
+                "center": [
+                    0.5 * (float(lo[0]) + float(hi[0])),
+                    0.5 * (float(lo[1]) + float(hi[1])),
+                    float(lo[2]),
+                ],
+                "neighbors": sorted(
+                    int(i)
+                    for i in set((room.neighbors or {}).values())
+                    if int(i) in selected
+                ),
+            }
+        )
+    return records
+
+
 def portals_from_rooms(rooms, *, mid_z: float = 1.5, width: float = 1.0, height: float = 2.1) -> list[dict]:
     """Build unique room-room doorway records from Inf2 HouseRoomResult-like objects."""
     by_idx = {int(r.room_index): r for r in rooms}
@@ -69,12 +101,19 @@ def portals_from_rooms(rooms, *, mid_z: float = 1.5, width: float = 1.0, height:
     return out
 
 
-def write_doorways_json(path: Path, portals: list[dict], *, allowed_rooms: list[int] | None = None) -> None:
+def write_doorways_json(
+    path: Path,
+    portals: list[dict],
+    *,
+    allowed_rooms: list[int] | None = None,
+    rooms: list[dict] | None = None,
+) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "format": "lbmca_house_tour_doorways_v1",
+        "format": "lbmca_house_tour_layout_v2",
         "allowed_rooms": list(allowed_rooms or []),
+        "rooms": list(rooms or []),
         "doorways": portals,
     }
     path.write_text(json.dumps(payload, indent=2))
