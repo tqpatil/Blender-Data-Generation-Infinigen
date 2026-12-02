@@ -910,7 +910,7 @@ def render_house_tour_shard(
 @app.function(
     image=gen_image,
     volumes={VOLUME_MOUNT: volume},
-    timeout=60 * 30,
+    timeout=60 * 60,
     memory=8192,
     cpu=2,
     scaledown_window=IDLE,
