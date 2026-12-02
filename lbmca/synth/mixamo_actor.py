@@ -43,7 +43,10 @@ def _clear_lb_nla_tracks(arm) -> None:
     anim.action = None
     for track in list(anim.nla_tracks):
         if track.name.startswith("LB_TrajectoryTiming"):
-            anim.nla_tracks.remove(track)
+            try:
+                anim.nla_tracks.remove(track)
+            except Exception:
+                pass
 
 
 def _action_span(action, max_action_span: int) -> tuple[float, float, float]:
@@ -52,8 +55,41 @@ def _action_span(action, max_action_span: int) -> tuple[float, float, float]:
     return f0, f1, max(1.0, f1 - f0)
 
 
-def _add_looped_strip(track, action, name: str, start: float, end: float, f0: float, f1: float, span: float):
-    """Place one or more NLA strips covering [start, end] at native 1:1 timing."""
+def _configure_strip_blend(strip, blend: float = 8.0) -> None:
+    """Crossfade at strip edges so REPLACE seams don't snap bones."""
+    b = max(0.0, float(blend))
+    try:
+        # A blend-in on the first strip fades from Blender's rest pose (T-pose).
+        # Start at full influence; only later strip boundaries may crossfade.
+        strip.blend_in = 0.0 if float(strip.frame_start) <= 0.001 else b
+        strip.blend_out = b
+    except Exception:
+        pass
+    try:
+        # Respect the explicit zero blend-in at frame zero.
+        strip.use_auto_blend = False
+    except Exception:
+        pass
+
+
+def _add_looped_strip(
+    track,
+    action,
+    name: str,
+    start: float,
+    end: float,
+    f0: float,
+    f1: float,
+    span: float,
+    *,
+    allow_repeat: bool = True,
+    blend: float = 8.0,
+):
+    """Place one or more NLA strips covering [start, end] at native 1:1 timing.
+
+    When ``allow_repeat`` is False (non-cyclic clip), play once then HOLD_FORWARD
+    instead of repeating (avoids arm teleports at loop boundaries).
+    """
     duration = max(float(end) - float(start), 1.0)
     strip = track.strips.new(name, int(start), action)
     strip.action_frame_start = f0
@@ -62,16 +98,20 @@ def _add_looped_strip(track, action, name: str, start: float, end: float, f0: fl
     strip.blend_type = "REPLACE"
     strip.influence = 1.0
     strip.frame_start = float(start)
-    if duration > span + 0.5:
+    # HOLD_FORWARD (not NOTHING): NOTHING left rest-pose / origin flashes in the
+    # 1-frame seams between emote↔walk REPLACE strips (actors "vanishing").
+    if duration > span + 0.5 and allow_repeat:
         try:
             strip.repeat = duration / span
             strip.frame_end = float(end)
-            strip.extrapolation = "NOTHING"
+            strip.extrapolation = "HOLD_FORWARD"
+            _configure_strip_blend(strip, blend)
             return [strip]
         except Exception:
             pass
         strip.frame_end = min(float(start) + span, float(end))
-        strip.extrapolation = "NOTHING"
+        strip.extrapolation = "HOLD_FORWARD"
+        _configure_strip_blend(strip, blend)
         strips = [strip]
         t = float(start) + span
         i = 1
@@ -84,14 +124,112 @@ def _add_looped_strip(track, action, name: str, start: float, end: float, f0: fl
             more.influence = 1.0
             more.frame_start = t
             more.frame_end = min(t + span, float(end))
-            more.extrapolation = "NOTHING"
+            more.extrapolation = "HOLD_FORWARD"
+            _configure_strip_blend(more, blend)
             strips.append(more)
             t += span
             i += 1
         return strips
+    # Non-cyclic / short: one playthrough, hold last pose for the rest.
     strip.frame_end = float(end)
     strip.extrapolation = "HOLD_FORWARD"
+    _configure_strip_blend(strip, blend)
     return [strip]
+
+
+def _enable_nla(arm) -> None:
+    """Ensure NLA strips evaluate (action slot cleared, use_nla on)."""
+    anim = arm.animation_data
+    if anim is None:
+        anim = arm.animation_data_create()
+    anim.action = None
+    # Blender 3.x/4.x: without use_nla, tracks are ignored when tweaking.
+    if hasattr(anim, "use_nla"):
+        anim.use_nla = True
+
+
+def action_loops_cleanly(
+    arm,
+    action,
+    *,
+    max_action_span: int = 90,
+    max_euler_delta: float = 0.55,
+) -> bool:
+    """True if start/end bone rotations are close enough to loop without a snap."""
+    import bpy
+    import mathutils
+
+    if action is None or arm is None:
+        return False
+    anim = arm.animation_data_create()
+    prev_action = anim.action
+    prev_use_nla = getattr(anim, "use_nla", True)
+    prev_frame = int(bpy.context.scene.frame_current)
+    if hasattr(anim, "use_nla"):
+        anim.use_nla = False
+    anim.action = action
+    f0, f1, _span = _action_span(action, max_action_span)
+    bone_names = [
+        n
+        for n in (
+            "mixamorig:Hips",
+            "mixamorig:Spine",
+            "mixamorig:Spine1",
+            "mixamorig:Spine2",
+            "mixamorig:LeftArm",
+            "mixamorig:RightArm",
+            "mixamorig:LeftForeArm",
+            "mixamorig:RightForeArm",
+            "mixamorig:LeftHand",
+            "mixamorig:RightHand",
+            "mixamorig:Neck",
+            "mixamorig:Head",
+        )
+        if n in arm.pose.bones
+    ]
+    if len(bone_names) < 4:
+        bone_names = [pb.name for pb in list(arm.pose.bones)[:16]]
+
+    def _pose_eulers():
+        out = []
+        for name in bone_names:
+            pb = arm.pose.bones.get(name)
+            if pb is None:
+                continue
+            # Prefer quaternion path for Mixamo.
+            try:
+                q = pb.matrix.to_quaternion()
+                out.append(q)
+            except Exception:
+                e = pb.rotation_euler
+                out.append(mathutils.Euler((e[0], e[1], e[2])).to_quaternion())
+        return out
+
+    try:
+        bpy.context.scene.frame_set(int(round(f0)))
+        bpy.context.view_layer.update()
+        q0 = _pose_eulers()
+        bpy.context.scene.frame_set(int(round(f1)))
+        bpy.context.view_layer.update()
+        q1 = _pose_eulers()
+    finally:
+        anim.action = prev_action
+        if hasattr(anim, "use_nla"):
+            anim.use_nla = prev_use_nla
+        bpy.context.scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+
+    if not q0 or len(q0) != len(q1):
+        return False
+    worst = 0.0
+    for a, b in zip(q0, q1):
+        # Quaternion angle between start and end.
+        try:
+            ang = float(a.rotation_difference(b).angle)
+        except Exception:
+            continue
+        worst = max(worst, ang)
+    return worst <= float(max_euler_delta)
 
 
 def configure_actor_nla_timing(
@@ -100,6 +238,7 @@ def configure_actor_nla_timing(
     n_frames: int,
     max_action_span: int = 180,
     loop: bool = True,
+    allow_repeat: bool | None = None,
 ):
     """Map an actor action onto the shared output clock via NLA.
 
@@ -112,9 +251,15 @@ def configure_actor_nla_timing(
 
     n_frames = max(2, int(n_frames))
     _clear_lb_nla_tracks(arm)
+    _enable_nla(arm)
     track = arm.animation_data.nla_tracks.new()
     track.name = "LB_TrajectoryTiming"
+    track.mute = False
     f0, f1, span = _action_span(action, max_action_span)
+    if allow_repeat is None:
+        allow_repeat = bool(loop) and action_loops_cleanly(
+            arm, action, max_action_span=max_action_span
+        )
     if loop:
         _add_looped_strip(
             track,
@@ -125,6 +270,8 @@ def configure_actor_nla_timing(
             f0,
             f1,
             span,
+            allow_repeat=bool(allow_repeat),
+            blend=8.0,
         )
     else:
         strip = track.strips.new(f"LB_{action.name}", 0, action)
@@ -136,6 +283,8 @@ def configure_actor_nla_timing(
         strip.frame_start = 0.0
         strip.frame_end = float(n_frames - 1)
         strip.extrapolation = "HOLD_FORWARD"
+        _configure_strip_blend(strip, 8.0)
+    _enable_nla(arm)
     bpy.context.view_layer.update()
     return {
         "action": action.name,
@@ -144,7 +293,91 @@ def configure_actor_nla_timing(
         "output_frame_start": 0,
         "output_frame_end": n_frames - 1,
         "loop": bool(loop),
+        "allow_repeat": bool(allow_repeat),
         "native_span": span,
+        "use_nla": True,
+    }
+
+
+def configure_walker_nla(
+    arm,
+    walk_action,
+    *,
+    n_frames: int,
+    n_move_frames: int,
+    max_action_span: int = 180,
+):
+    """Single walk clip: loop while root XY moves, then HOLD_FORWARD (no in-place gait).
+
+    Never blends in a separate emote action — walkers are walk-only.
+    """
+    import bpy
+
+    if walk_action is None:
+        raise ValueError("walk_action is required for walker NLA")
+    n_frames = max(2, int(n_frames))
+    n_move = max(0, min(int(n_move_frames), n_frames))
+    _clear_lb_nla_tracks(arm)
+    _enable_nla(arm)
+    track = arm.animation_data.nla_tracks.new()
+    track.name = "LB_WalkerTiming"
+    track.mute = False
+    f0, f1, span = _action_span(walk_action, max_action_span)
+    walk_loops = action_loops_cleanly(arm, walk_action, max_action_span=max_action_span)
+    segments = []
+    if n_move > 0:
+        _add_looped_strip(
+            track,
+            walk_action,
+            f"LB_walk_move",
+            0.0,
+            float(max(n_move - 1, 0)),
+            f0,
+            f1,
+            span,
+            allow_repeat=bool(walk_loops),
+            blend=6.0,
+        )
+        segments.append(
+            {
+                "mode": "walk",
+                "start": 0,
+                "end": n_move - 1,
+                "action": walk_action.name,
+                "loops": bool(walk_loops),
+            }
+        )
+    if n_move < n_frames:
+        # Frozen pose at end of travel — do not loop the gait on fixed XY.
+        strip = track.strips.new(f"LB_walk_hold", max(n_move, 0), walk_action)
+        strip.action_frame_start = f1
+        strip.action_frame_end = f1
+        strip.scale = 1.0
+        strip.blend_type = "REPLACE"
+        strip.influence = 1.0
+        strip.frame_start = float(n_move)
+        strip.frame_end = float(n_frames - 1)
+        strip.extrapolation = "HOLD_FORWARD"
+        _configure_strip_blend(strip, 4.0)
+        segments.append(
+            {
+                "mode": "hold",
+                "start": n_move,
+                "end": n_frames - 1,
+                "action": walk_action.name,
+                "loops": False,
+            }
+        )
+    _enable_nla(arm)
+    bpy.context.view_layer.update()
+    return {
+        "segments": segments,
+        "n_frames": n_frames,
+        "n_move_frames": n_move,
+        "use_nla": True,
+        "walk_action": walk_action.name,
+        "walk_loops": bool(walk_loops),
+        "role": "walker",
     }
 
 
@@ -155,16 +388,60 @@ def configure_actor_mode_nla(
     walk_action,
     modes: list[str],
     max_action_span: int = 180,
+    walk_speed_mps: float | None = None,
+    walk_clip_speed_mps: float | None = None,
 ):
-    """NLA strips that follow emote/walk mode segments on the shared clock."""
+    """NLA strips that follow emote/walk mode segments on the shared clock.
+
+    ``walk_speed_mps`` / ``walk_clip_speed_mps`` optionally scale walk strip
+    playback so foot cadence matches projected root travel (reduces skating).
+    """
     import bpy
+
+    if walk_action is None:
+        raise ValueError("walk_action is required for mode NLA (got None)")
+    if (
+        any(str(m).lower() == "walk" for m in modes)
+        and walk_action is emote_action
+        and getattr(walk_action, "name", "") == getattr(emote_action, "name", "")
+    ):
+        # Same Action object usually means place_mixamos fell back to the emote
+        # clip for walking — that reads as sliding. Allow only if caller reused
+        # a dedicated locomotion action intentionally (distinct name prefix).
+        print(
+            "[mixamo] WARN walk_action is the same object as emote_action; "
+            "walk segments may look like sliding",
+            flush=True,
+        )
 
     n_frames = max(2, len(modes))
     _clear_lb_nla_tracks(arm)
+    _enable_nla(arm)
     track = arm.animation_data.nla_tracks.new()
     track.name = "LB_TrajectoryTiming"
+    track.mute = False
     emote_span = _action_span(emote_action, max_action_span)
-    walk_span = _action_span(walk_action or emote_action, max_action_span)
+    walk_span = _action_span(walk_action, max_action_span)
+    walk_scale = 1.0
+    if (
+        walk_speed_mps is not None
+        and walk_clip_speed_mps is not None
+        and float(walk_clip_speed_mps) > 0.05
+        and float(walk_speed_mps) > 0.05
+    ):
+        # scale>1 plays faster (shorter strides visually match higher root speed)
+        ratio = float(walk_speed_mps) / float(walk_clip_speed_mps)
+        walk_scale = max(0.65, min(1.6, ratio))
+
+    blend = 8.0
+    emote_loops = action_loops_cleanly(arm, emote_action, max_action_span=max_action_span)
+    walk_loops = action_loops_cleanly(arm, walk_action, max_action_span=max_action_span)
+    # Separate tracks so emote/walk strips can soft-blend at boundaries without
+    # fighting for the same NLA track slot (same-track strips cannot overlap).
+    track_emote = track
+    track_walk = arm.animation_data.nla_tracks.new()
+    track_walk.name = "LB_TrajectoryTiming_Walk"
+    track_walk.mute = False
     segments = []
     index = 0
     while index < n_frames:
@@ -175,22 +452,62 @@ def configure_actor_mode_nla(
             if nxt != mode:
                 break
             end += 1
-        action = walk_action if mode == "walk" and walk_action is not None else emote_action
-        f0, f1, span = walk_span if mode == "walk" and walk_action is not None else emote_span
-        _add_looped_strip(
-            track,
+        action = walk_action if mode == "walk" else emote_action
+        f0, f1, span = walk_span if mode == "walk" else emote_span
+        strip_start = float(index)
+        strip_end = float(max(end - 1, index))
+        # Extend slightly into the neighboring mode for crossfade (other track).
+        if index > 0:
+            strip_start = max(0.0, strip_start - blend)
+        if end < n_frames:
+            strip_end = min(float(n_frames - 1), strip_end + blend)
+        allow_rep = walk_loops if mode == "walk" else emote_loops
+        # Short emote holds: never hard-repeat a non-cyclic gesture.
+        if mode == "emote" and not emote_loops:
+            allow_rep = False
+        dest = track_walk if mode == "walk" else track_emote
+        strips = _add_looped_strip(
+            dest,
             action,
             f"LB_{mode}_{index}",
-            float(index),
-            float(max(end - 1, index)),
+            strip_start,
+            strip_end,
             f0,
             f1,
             span,
+            allow_repeat=bool(allow_rep),
+            blend=blend,
         )
-        segments.append({"mode": mode, "start": index, "end": end - 1, "action": action.name})
+        if mode == "walk" and abs(walk_scale - 1.0) > 1e-3:
+            for strip in strips:
+                try:
+                    strip.scale = float(walk_scale)
+                except Exception:
+                    pass
+        segments.append(
+            {
+                "mode": mode,
+                "start": index,
+                "end": end - 1,
+                "action": action.name,
+                "scale": float(walk_scale if mode == "walk" else 1.0),
+                "loops": bool(allow_rep),
+            }
+        )
         index = end
+    _enable_nla(arm)
     bpy.context.view_layer.update()
-    return {"segments": segments, "n_frames": n_frames}
+    return {
+        "segments": segments,
+        "n_frames": n_frames,
+        "use_nla": True,
+        "walk_action": walk_action.name,
+        "emote_action": emote_action.name,
+        "walk_scale": float(walk_scale),
+        "emote_loops": bool(emote_loops),
+        "walk_loops": bool(walk_loops),
+        "blend_frames": float(blend),
+    }
 
 
 def load_mixamo_action(anim: Path, global_scale: float = 1.0):
@@ -285,6 +602,280 @@ def actor_frame_state(
     }
 
 
+def action_footprint_clear(
+    arm,
+    meshes,
+    action,
+    xy,
+    floor_z: float,
+    yaw: float,
+    *,
+    clearance_fn,
+    n_samples: int = 8,
+    max_action_span: int = 90,
+    radius_scale: float = 0.55,
+    min_radius: float = 0.55,
+) -> bool:
+    """Scrub ``action`` at a fixed root pose; require clearance on animated AABBs.
+
+    ``clearance_fn(x, y, z, radius=...)`` should match ``place_mixamos._clearance_ok``.
+    Restores prior action / NLA flags on exit.
+    """
+    import bpy
+
+    if action is None or clearance_fn is None:
+        return False
+    anim = arm.animation_data_create()
+    prev_action = anim.action
+    prev_use_nla = getattr(anim, "use_nla", True)
+    prev_frame = int(bpy.context.scene.frame_current)
+    prev_matrix = arm.matrix_world.copy()
+    if hasattr(anim, "use_nla"):
+        anim.use_nla = False
+    anim.action = action
+    f0, f1, span = _action_span(action, max_action_span)
+    n_samples = max(2, int(n_samples))
+    ok = True
+    try:
+        for i in range(n_samples):
+            u = i / max(1, n_samples - 1)
+            fr = f0 + u * span
+            bpy.context.scene.frame_set(int(round(fr)))
+            set_actor_on_path(arm, meshes, xy, float(floor_z), yaw=float(yaw))
+            bpy.context.view_layer.update()
+            st = actor_frame_state(
+                "tmp",
+                arm,
+                meshes,
+                int(round(fr)),
+                24.0,
+                room_i=0,
+                xy=xy,
+                z=float(floor_z),
+                yaw=float(yaw),
+                mode="emote",
+                padding_m=0.06,
+            )
+            r = max(float(min_radius), float(st["radius_m"]) * float(radius_scale))
+            cx, cy = float(st["center"][0]), float(st["center"][1])
+            if not clearance_fn(cx, cy, float(floor_z), radius=r):
+                ok = False
+                break
+            lo, hi = st["aabb_min"], st["aabb_max"]
+            for px, py in (
+                (lo[0], lo[1]),
+                (lo[0], hi[1]),
+                (hi[0], lo[1]),
+                (hi[0], hi[1]),
+            ):
+                if not clearance_fn(
+                    float(px), float(py), float(floor_z), radius=max(0.35, r * 0.45)
+                ):
+                    ok = False
+                    break
+            if not ok:
+                break
+    finally:
+        anim.action = prev_action
+        if hasattr(anim, "use_nla"):
+            anim.use_nla = prev_use_nla
+        arm.matrix_world = prev_matrix
+        bpy.context.scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+    return ok
+
+
+def create_actor_root(arm, name: str, xy, yaw: float):
+    """Parent an armature under a stable root-motion Empty, preserving world pose."""
+    import bpy
+
+    world = arm.matrix_world.copy()
+    root = bpy.data.objects.new(str(name), None)
+    bpy.context.scene.collection.objects.link(root)
+    root.empty_display_type = "PLAIN_AXES"
+    root.empty_display_size = 0.35
+    root.location = (float(xy[0]), float(xy[1]), 0.0)
+    root.rotation_mode = "XYZ"
+    root.rotation_euler = (0.0, 0.0, float(yaw))
+    bpy.context.view_layer.update()
+    arm.parent = root
+    arm.matrix_world = world
+    bpy.context.view_layer.update()
+    return root
+
+
+def ground_final_nla(
+    arm,
+    meshes,
+    floor_z: float,
+    *,
+    n_frames: int,
+    sample_count: int = 18,
+    eps: float = 0.03,
+):
+    """Ground the final evaluated NLA once, then validate its whole vertical range.
+
+    Unlike ``seat_feet`` this does not re-seat every sampled pose. A single fixed
+    armature-local Z is selected from the worst (lowest) evaluated pose.
+    """
+    import bpy
+
+    scene = bpy.context.scene
+    prev_frame = int(scene.frame_current)
+    n_frames = max(2, int(n_frames))
+    count = max(4, min(int(sample_count), n_frames))
+    frames = sorted(
+        {
+            int(round(i * (n_frames - 1) / max(1, count - 1)))
+            for i in range(count)
+        }
+    )
+    pre_zmins = []
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            arr = mesh_world_pts(meshes)
+            if arr is not None:
+                pre_zmins.append(float(arr[:, 2].min()))
+        if not pre_zmins:
+            return {"ok": False, "error": "no_evaluated_mesh"}
+        corrections = [float(floor_z) + float(eps) - z for z in pre_zmins]
+        correction = max(corrections)
+        arm.location.z += correction
+        bpy.context.view_layer.update()
+
+        mesh_mins = []
+        mesh_maxs = []
+        hips_mins = []
+        hips = find_hips(arm)
+        for frame in frames:
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            arr = mesh_world_pts(meshes)
+            if arr is None:
+                continue
+            mesh_mins.append(float(arr[:, 2].min()))
+            mesh_maxs.append(float(arr[:, 2].max()))
+            if hips is not None:
+                hips_mins.append(float((arm.matrix_world @ hips.head).z))
+        if not mesh_mins:
+            return {"ok": False, "error": "no_post_ground_mesh"}
+        height_min = min(b - a for a, b in zip(mesh_mins, mesh_maxs))
+        hips_min = min(hips_mins) if hips_mins else float(floor_z) + 0.8
+        correction_range = max(corrections) - min(corrections)
+        ok = (
+            min(mesh_mins) >= float(floor_z) - 0.02
+            and hips_min >= float(floor_z) + 0.62
+            and height_min >= 1.0
+            and abs(correction) <= 0.28
+            and correction_range <= 0.22
+        )
+        return {
+            "ok": bool(ok),
+            "mesh_min_z": min(mesh_mins),
+            "mesh_max_z": max(mesh_maxs),
+            "hips_min_z": hips_min,
+            "height_min": height_min,
+            "ground_correction": correction,
+            "ground_correction_range": correction_range,
+            "sample_frames": frames,
+        }
+    finally:
+        scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+
+
+def final_nla_envelope(
+    arm,
+    meshes,
+    root,
+    *,
+    n_frames: int,
+    sample_count: int = 24,
+    padding: float = 0.12,
+):
+    """Conservative horizontal radius of the final evaluated actor about root."""
+    import bpy
+    import numpy as np
+
+    scene = bpy.context.scene
+    prev_frame = int(scene.frame_current)
+    n_frames = max(2, int(n_frames))
+    count = max(6, min(int(sample_count), n_frames))
+    frames = sorted(
+        {
+            int(round(i * (n_frames - 1) / max(1, count - 1)))
+            for i in range(count)
+        }
+    )
+    radius = 0.0
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            arr = mesh_world_pts(meshes)
+            if arr is None:
+                continue
+            center = np.array([float(root.location.x), float(root.location.y)])
+            radius = max(
+                radius,
+                float(np.linalg.norm(arr[:, :2] - center[None, :], axis=1).max()),
+            )
+        return max(0.55, float(radius) + float(padding))
+    finally:
+        scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+
+
+def action_envelope_radius(
+    arm,
+    meshes,
+    action,
+    root_xy,
+    *,
+    max_action_span: int = 180,
+    sample_count: int = 20,
+    padding: float = 0.14,
+):
+    """Conservative XY radius for an action around a stable root coordinate."""
+    import bpy
+    import numpy as np
+
+    scene = bpy.context.scene
+    anim = arm.animation_data_create()
+    prev_frame = int(scene.frame_current)
+    prev_action = anim.action
+    prev_use_nla = getattr(anim, "use_nla", True)
+    prev_matrix = arm.matrix_world.copy()
+    f0, f1, span = _action_span(action, max_action_span)
+    if hasattr(anim, "use_nla"):
+        anim.use_nla = False
+    anim.action = action
+    radius = 0.0
+    try:
+        for i in range(max(6, int(sample_count))):
+            u = i / max(1, int(sample_count) - 1)
+            scene.frame_set(int(round(f0 + u * span)))
+            bpy.context.view_layer.update()
+            arr = mesh_world_pts(meshes)
+            if arr is None:
+                continue
+            center = np.asarray([float(root_xy[0]), float(root_xy[1])])
+            radius = max(
+                radius,
+                float(np.linalg.norm(arr[:, :2] - center[None, :], axis=1).max()),
+            )
+        return max(0.58, radius + float(padding))
+    finally:
+        anim.action = prev_action
+        if hasattr(anim, "use_nla"):
+            anim.use_nla = prev_use_nla
+        arm.matrix_world = prev_matrix
+        scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+
+
 def find_hips(arm):
     for n in ("mixamorig:Hips", "mixamorig_Hips", "mixamo:Hips", "Hips", "hips"):
         if n in arm.pose.bones:
@@ -342,16 +933,19 @@ def mute_non_rotation(action):
 
 
 def _raycast_floor_z(arm, fallback_z: float) -> float:
-    """Hit the top surface under the actor (rugs/raised floors), not just room z0.
+    """Hit the room floor under the actor — never furniture tops.
 
     Disable Mixamo in the view layer so the ray doesn't hit the actor's own mesh.
+    If no clean floor hit is found, return ``fallback_z`` unchanged.
     """
     import bpy
     from mathutils import Vector
 
+    from lbmca.synth.place_mixamos import is_furniture_name
+
     hidden = []
     for o in bpy.data.objects:
-        if o.name.startswith("mixamo"):
+        if o.name.startswith("mixamo") or "mixamo" in o.name.lower():
             hidden.append((o, o.hide_get()))
             o.hide_set(True)
     bpy.context.view_layer.update()
@@ -365,6 +959,9 @@ def _raycast_floor_z(arm, fallback_z: float) -> float:
         # Prefer the hit closest to the room floor — not furniture tops.
         best = float(fallback_z)
         best_d = 1e9
+        found = False
+        z_lo = float(fallback_z) - 0.12
+        z_hi = float(fallback_z) + 0.12
         for dx, dy in (
             (0.0, 0.0),
             (0.2, 0.0),
@@ -375,18 +972,21 @@ def _raycast_floor_z(arm, fallback_z: float) -> float:
             (-0.15, -0.15),
         ):
             o = Vector((float(origin.x) + dx, float(origin.y) + dy, float(origin.z) + 1.2))
-            ok, loc, _n, _i, _obj, _m = bpy.context.scene.ray_cast(
+            ok, loc, _n, _i, obj, _m = bpy.context.scene.ray_cast(
                 dg, o, Vector((0.0, 0.0, -1.0))
             )
-            if ok and loc is not None:
-                z = float(loc.z)
-                # Reject tabletops / counters sitting well above the floor.
-                if float(fallback_z) - 0.4 <= z <= float(fallback_z) + 0.35:
-                    d = abs(z - float(fallback_z))
-                    if d < best_d:
-                        best_d = d
-                        best = z
-        return best
+            if not ok or loc is None:
+                continue
+            if obj is not None and is_furniture_name(obj.name):
+                continue
+            z = float(loc.z)
+            if z_lo <= z <= z_hi:
+                d = abs(z - float(fallback_z))
+                if d < best_d:
+                    best_d = d
+                    best = z
+                    found = True
+        return best if found else float(fallback_z)
     finally:
         for o, was in hidden:
             o.hide_set(was)
@@ -415,12 +1015,22 @@ def _foot_z_min(arm, meshes) -> float | None:
     return min(zs) if zs else None
 
 
-def seat_feet(arm, meshes, floor_z: float, eps: float = 0.03):
-    """Lift/drop armature so feet sit on the floor under the actor."""
+def seat_feet(arm, meshes, floor_z: float, eps: float = 0.03, *, pin_z: bool = True):
+    """Lift/drop armature so feet sit on the floor under the actor.
+
+    When ``pin_z`` is True (default), never climb onto furniture: the raycast
+    target is clamped to ``floor_z ± 0.05``.
+    """
     import bpy
 
     # Tiny bias so soles clear z-fighting without floating.
-    target = _raycast_floor_z(arm, floor_z) + 0.02
+    raw = _raycast_floor_z(arm, floor_z) + 0.02
+    if pin_z:
+        lo = float(floor_z) - 0.05
+        hi = float(floor_z) + 0.05
+        target = max(lo, min(hi, float(raw)))
+    else:
+        target = float(raw)
     zmin = _foot_z_min(arm, meshes)
     if zmin is None:
         return 0.0
@@ -432,6 +1042,12 @@ def seat_feet(arm, meshes, floor_z: float, eps: float = 0.03):
         dz2 = float(target) + float(eps) - float(zmin2)
         if abs(dz2) > 1e-4:
             arm.location.z += dz2
+            bpy.context.view_layer.update()
+    # Hard pin: keep armature Z from drifting onto seats.
+    if pin_z:
+        zmin3 = _foot_z_min(arm, meshes)
+        if zmin3 is not None and zmin3 > float(floor_z) + 0.12:
+            arm.location.z += float(floor_z) + float(eps) - float(zmin3)
             bpy.context.view_layer.update()
     return dz
 

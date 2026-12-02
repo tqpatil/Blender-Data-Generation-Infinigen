@@ -70,3 +70,6 @@ models/mixamo/realistic/**
 !models/mixamo/realistic/.gitkeep
 # Keep Modal Inf1 house entrypoint; ignore other Modal apps at add-time via pathspec
 modal/__pycache__/
+
+# Mixamo local auth (never commit)
+configs/mixamo_auth.local.env

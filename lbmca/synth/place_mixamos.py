@@ -77,13 +77,128 @@ def _clearance_ok(x, y, z0, radius=0.72, heights=(0.3, 0.55, 0.85, 1.15, 1.45)):
             bpy.context.view_layer.update()
 
 
+def segment_clear_xy(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    z0: float,
+    *,
+    margin: float = 0.28,
+    height: float = 0.9,
+) -> bool:
+    """True if torso-height ray a→b is free of walls/furniture (Mixamos hidden)."""
+    import bpy
+    from mathutils import Vector
+
+    dx, dy = float(bx) - float(ax), float(by) - float(ay)
+    dist = math.hypot(dx, dy)
+    if dist < 1e-4:
+        return True
+    ux, uy = dx / dist, dy / dist
+    hidden = []
+    for o in bpy.data.objects:
+        if "mixamo" in o.name.lower():
+            hidden.append((o, o.hide_get()))
+            o.hide_set(True)
+    if hidden:
+        bpy.context.view_layer.update()
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        origin = Vector((ax + ux * 0.05, ay + uy * 0.05, float(z0) + float(height)))
+        cast_dist = max(0.05, dist - float(margin))
+        hit, loc, nrm, _i, obj, _m = bpy.context.scene.ray_cast(
+            dg, origin, Vector((ux, uy, 0.0)), distance=cast_dist
+        )
+        if not hit:
+            return True
+        if obj is not None and "mixamo" in (obj.name or "").lower():
+            return True
+        # Ignore near-horizontal floor hits.
+        if nrm is not None and abs(float(nrm.z)) > 0.75:
+            return True
+        name = (obj.name if obj is not None else "").lower()
+        if any(k in name for k in ("floor", "ceiling", "terrain", "ground")):
+            return True
+        return False
+    finally:
+        for o, was in hidden:
+            o.hide_set(was)
+        if hidden:
+            bpy.context.view_layer.update()
+
+
+def min_wall_clearance(x: float, y: float, z0: float, height: float = 0.9) -> float:
+    """Nearest horizontal obstacle distance at torso height (Mixamos hidden)."""
+    import bpy
+    from mathutils import Vector
+
+    hidden = []
+    for o in bpy.data.objects:
+        if "mixamo" in o.name.lower():
+            hidden.append((o, o.hide_get()))
+            o.hide_set(True)
+    if hidden:
+        bpy.context.view_layer.update()
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        origin = Vector((float(x), float(y), float(z0) + float(height)))
+        best = 1e9
+        for ang in range(0, 360, 30):
+            rad = math.radians(ang)
+            direction = Vector((math.cos(rad), math.sin(rad), 0.0))
+            ok, loc, *_rest = bpy.context.scene.ray_cast(dg, origin, direction)
+            if ok and loc is not None:
+                best = min(best, (Vector(loc) - origin).length)
+        return float(best if best < 1e8 else 10.0)
+    finally:
+        for o, was in hidden:
+            o.hide_set(was)
+        if hidden:
+            bpy.context.view_layer.update()
+
+
+FURNITURE_NAME_TOKENS = (
+    "bed",
+    "sofa",
+    "couch",
+    "table",
+    "desk",
+    "chair",
+    "seat",
+    "seating",
+    "shelf",
+    "cabinet",
+    "counter",
+    "toilet",
+    "bathtub",
+    "sink",
+    "ottoman",
+    "stool",
+    "bench",
+    "nightstand",
+    "dresser",
+    "coffeetable",
+    "coffee_table",
+    "furniture",
+    "armchair",
+    "loveseat",
+    "recliner",
+)
+
+
+def is_furniture_name(name: str | None) -> bool:
+    low = (name or "").lower()
+    return any(b in low for b in FURNITURE_NAME_TOKENS)
+
+
 def _floor_ok(z_hit, z0, tol=0.12):
     """True floor only — reject bed/sofa tops as standing surfaces."""
     return z_hit is not None and abs(float(z_hit) - float(z0)) <= tol
 
 
-def _floor_hit_ok(x, y, z0):
-    """Ray down must hit near room floor, not furniture named bed/sofa/table."""
+def _floor_ray_z(x, y, z_origin: float):
+    """Raw down-ray Z (furniture filtered). No height gate — for floor estimation."""
     import bpy
     from mathutils import Vector
 
@@ -97,36 +212,28 @@ def _floor_hit_ok(x, y, z0):
     try:
         dg = bpy.context.evaluated_depsgraph_get()
         ok, loc, _n, _i, obj, _m = bpy.context.scene.ray_cast(
-            dg, Vector((x, y, z0 + 2.4)), Vector((0.0, 0.0, -1.0))
+            dg, Vector((x, y, float(z_origin) + 2.4)), Vector((0.0, 0.0, -1.0))
         )
         if not ok or loc is None:
             return None
-        if not _floor_ok(float(loc.z), z0):
+        if obj is not None and is_furniture_name(obj.name):
             return None
-        if obj is not None:
-            low = obj.name.lower()
-            bad = (
-                "bed",
-                "sofa",
-                "couch",
-                "table",
-                "desk",
-                "chair",
-                "shelf",
-                "cabinet",
-                "counter",
-                "toilet",
-                "bathtub",
-                "sink",
-            )
-            if any(b in low for b in bad):
-                return None
         return float(loc.z)
     finally:
         for o, was in hidden:
             o.hide_set(was)
         if hidden:
             bpy.context.view_layer.update()
+
+
+def _floor_hit_ok(x, y, z0, tol: float = 0.12):
+    """Ray down must hit near room floor, not furniture named bed/sofa/table."""
+    z_hit = _floor_ray_z(x, y, z0)
+    if z_hit is None:
+        return None
+    if not _floor_ok(z_hit, z0, tol=tol):
+        return None
+    return float(z_hit)
 
 
 def sample_actor_xy(
@@ -196,6 +303,35 @@ def _remove_actor(entry: dict) -> None:
             pass
 
 
+def list_loco_clips(mixamo_dir: Path) -> list[Path]:
+    """Locomotion FBXs: prefer ``loco_root/``, then legacy root Walking/Jogging/Running."""
+    mixamo_dir = Path(mixamo_dir)
+    out: list[Path] = []
+    seen_stems: set[str] = set()
+    loco_dir = mixamo_dir / "loco_root"
+    if loco_dir.is_dir():
+        for p in sorted(loco_dir.glob("*.fbx")):
+            try:
+                if p.is_file() and p.stat().st_size > 10_000:
+                    out.append(p)
+                    seen_stems.add(p.stem.lower())
+            except OSError:
+                continue
+    for name in ("Walking.fbx", "YBot_Walking.fbx", "Jogging.fbx", "Running.fbx", "Fast Run.fbx"):
+        p = mixamo_dir / name
+        try:
+            if (
+                p.is_file()
+                and p.stat().st_size > 10_000
+                and p.stem.lower() not in seen_stems
+            ):
+                out.append(p)
+                seen_stems.add(p.stem.lower())
+        except OSError:
+            continue
+    return out
+
+
 def list_emote_clips(mixamo_dir: Path) -> list[Path]:
     """Standing Mixamo emote FBXs under ``mixamo_dir/emotes`` (if present)."""
     emote_dir = Path(mixamo_dir) / "emotes"
@@ -217,14 +353,14 @@ def place_actors_in_rooms(
     roster=("Remy", "Michelle", "Aj", "James", "YBot_Walking"),
     seed: int = 0,
     target_height: float = 1.72,
-    max_per_room: int = 2,
+    max_per_room: int = 3,
     max_total: int | None = None,
     room_indices: list[int] | None = None,
     avoid_xy_by_room: dict | None = None,
     min_cam_dist: float = 2.0,
     walk_fbx: Path | str | None = None,
 ):
-    """Import Mixamos with a hard cap of ≤2 per room (and optional global max).
+    """Import Mixamos with a hard cap of ≤3 per room (and optional global max).
 
     If `room_indices` is set, only those rooms get actors (avoids crowding the
     camera with off-tour rooms bleeding through doorways).
@@ -233,6 +369,7 @@ def place_actors_in_rooms(
     random in-place emote (idle / look-around / clap / …) instead of Walking.
 
     ``walk_fbx`` overrides the locomotion clip (catalog / --actor-locomotion).
+    Each actor keeps one fixed (loco, emote) pair for the whole clip.
     """
     import bpy
 
@@ -243,16 +380,26 @@ def place_actors_in_rooms(
     )
 
     mixamo_dir = Path(mixamo_dir)
+    loco_pool = list_loco_clips(mixamo_dir)
     if walk_fbx is not None:
         walk_fbx = Path(walk_fbx)
         if not walk_fbx.is_file():
-            walk_fbx = mixamo_dir / walk_fbx.name
+            # Allow catalog-relative paths like loco_root/Walking.fbx
+            cand = mixamo_dir / walk_fbx
+            if cand.is_file():
+                walk_fbx = cand
+            else:
+                walk_fbx = mixamo_dir / walk_fbx.name
+    elif loco_pool:
+        walk_fbx = loco_pool[0]
     else:
         walk_fbx = mixamo_dir / "Walking.fbx"
     if not walk_fbx.is_file():
         walk_fbx = mixamo_dir / "YBot_Walking.fbx"
-    # Hard rule: never more than 2 Mixamos in one room
-    max_per_room = max(0, min(int(max_per_room), 2))
+    if not walk_fbx.is_file() and loco_pool:
+        walk_fbx = loco_pool[0]
+    # Hard rule: never more than 3 Mixamos in one room
+    max_per_room = max(0, min(int(max_per_room), 3))
     if max_total is not None:
         max_total = max(0, int(max_total))
     rng = random.Random(int(seed))
@@ -282,8 +429,8 @@ def place_actors_in_rooms(
         room = rooms[ri]
         if max_total is not None and len(placed_all) >= max_total:
             break
-        # 0/1/2 with preference for 1–2 when space allows
-        n = rng.choice((1, 1, 2))
+        # Uniform 0..max_per_room; clearance failures may place fewer.
+        n = rng.randint(0, max_per_room)
         n = min(n, max_per_room)
         if max_total is not None:
             n = min(n, max_total - len(placed_all))
@@ -328,18 +475,39 @@ def place_actors_in_rooms(
             arm.name = f"mixamo_actor_r{ri}_{k}"
             for mi, m in enumerate(meshes):
                 m.name = f"mixamo_skin_r{ri}_{k}_{mi}"
-            walk_action = None
-            walk_src = walk_fbx if walk_fbx.is_file() else None
+            # Fixed loco clip for this actor (scene override, else random from pool).
+            if walk_fbx.is_file():
+                walk_src = walk_fbx
+            elif loco_pool:
+                walk_src = rng.choice(loco_pool)
+            else:
+                walk_src = None
             if char.endswith("_Walking") or char == "YBot_Walking":
+                # Character file itself is a walking clip.
                 walk_src = fbx
-            if walk_src is not None and Path(anim).resolve() != Path(walk_src).resolve():
+            walk_action = None
+            if walk_src is None or not Path(walk_src).is_file():
+                raise RuntimeError(
+                    f"No locomotion FBX for actor room{ri}/{char}. "
+                    f"Put Walking.fbx or loco_root/*.fbx under {mixamo_dir}"
+                )
+            if Path(anim).resolve() == Path(walk_src).resolve():
+                # Emote fell back to the walk file — still usable, but note it.
+                walk_action = action
+                print(
+                    f"[place] WARN room{ri} emote==walk ({Path(anim).stem}); "
+                    "actor will only show locomotion pose",
+                    flush=True,
+                )
+            else:
                 try:
                     walk_action = load_mixamo_action(walk_src, global_scale=float(scale))
                 except Exception as exc:
-                    print(f"[place] walk action load failed ({walk_src.name}): {exc}", flush=True)
-                    walk_action = action
-            else:
-                walk_action = action
+                    raise RuntimeError(
+                        f"Failed to load walk action from {walk_src}: {exc}"
+                    ) from exc
+            if walk_action is None:
+                raise RuntimeError(f"walk_action is None after load ({walk_src})")
             yaw = rng.uniform(-math.pi, math.pi)
             set_actor_on_path(arm, meshes, (x, y), zf, yaw=yaw)
             room_placed.append((x, y, zf))
@@ -349,6 +517,7 @@ def place_actors_in_rooms(
                     "meshes": meshes,
                     "action": action,
                     "walk_action": walk_action,
+                    "walk_fbx": str(Path(walk_src).name),
                     "room_i": ri,
                     "xy": (x, y),
                     "z": zf,
@@ -359,8 +528,8 @@ def place_actors_in_rooms(
                 }
             )
             print(
-                f"[place] room{ri} {char} anim={Path(anim).stem} "
-                f"walk={Path(walk_src).stem if walk_src else 'none'} "
+                f"[place] room{ri} {char} emote={Path(anim).stem} "
+                f"walk={Path(walk_src).stem} "
                 f"at ({x:.2f},{y:.2f},{zf:.2f}) yaw={yaw:.2f}",
                 flush=True,
             )
@@ -428,12 +597,12 @@ def bake_actor_motion(
     brake_frames: int = 10,
     actor_radius_m: float = 0.78,
 ):
-    """Per-frame XY/yaw tracks: emote → walk to a new spot → brake/emote → …
+    """Per-frame XY/yaw tracks: fixed loco chord ping-pong + repeated emote.
 
-    Root travel uses catalog/measured Mixamo gait speed (root-motion equivalent):
-    armature XY is projected along a collision-safe chord at ``walk_speed`` m/s.
-    Bone location fcurves stay muted (Blender Mixamo axis quirk); hips displacement
-    is encoded as this speed instead of unmuted bone locs.
+    Picks one collision-safe walk endpoint once, then repeats:
+    emote hold → walk to endpoint → brake → emote → walk back → …
+    Root travel uses catalog/measured Mixamo gait speed; bone location fcurves
+    stay muted (Blender Mixamo axis quirk).
 
     ``point_clear(x, y, z)`` optional ESDF/extra gate. ``brake_frames`` trims the
     end of a walk into emote/stop so NLA can blend before obstacles.
@@ -490,6 +659,87 @@ def bake_actor_motion(
                     return False
             return True
 
+        def _build_walk(ax: float, ay: float, bx: float, by: float, start_t: int):
+            nonlocal walks_attempted, walks_skipped_clearance
+            walks_attempted += 1
+            dist = math.hypot(bx - ax, by - ay)
+            if dist < min_walk * 0.5:
+                walks_skipped_clearance += 1
+                return None, cur_yaw
+            n_w = max(
+                walk_frames[0],
+                min(
+                    walk_frames[1],
+                    int(dist / max(walk_speed, 1e-3) * fps),
+                ),
+            )
+            n_w = min(n_w, n_frames - start_t)
+            if n_w < 4:
+                walks_skipped_clearance += 1
+                return None, cur_yaw
+            pts = []
+            for k in range(1, n_w + 1):
+                u = k / n_w
+                x = ax + (bx - ax) * u
+                y = ay + (by - ay) * u
+                frame_i = start_t + k - 1
+                if any(math.hypot(x - cx, y - cy) < min_cam_dist for cx, cy in avoid):
+                    walks_skipped_clearance += 1
+                    return None, cur_yaw
+                if _blocked_by_actors(x, y, frame_i):
+                    walks_skipped_clearance += 1
+                    return None, cur_yaw
+                if not _xy_clear(x, y):
+                    walks_skipped_clearance += 1
+                    return None, cur_yaw
+                if segment_clear is not None:
+                    prev = pts[-1] if pts else (ax, ay)
+                    a2 = (prev[0], prev[1], zf + 0.9)
+                    b2 = (x, y, zf + 0.9)
+                    if not segment_clear(a2, b2):
+                        walks_skipped_clearance += 1
+                        return None, cur_yaw
+                pts.append((x, y))
+            face = face_yaw_from_tangent((bx - ax, by - ay))
+            return pts, face
+
+        # One collision-safe endpoint for the whole clip (repeated ping-pong).
+        home = (x0, y0)
+        away = None
+        others_here = [
+            (float(op["xy"][0]), float(op["xy"][1]), float(op["z"]))
+            for oj, op in enumerate(placed)
+            if oj != pi and int(op["room_i"]) == ri
+        ]
+        if allow_walks and spawn_ok:
+            for _try in range(24):
+                goal = sample_actor_xy(
+                    room,
+                    [(x0, y0, zf)] + others_here,
+                    rng,
+                    max_tries=40,
+                    avoid_xy=avoid,
+                    min_cam_dist=min_cam_dist,
+                )
+                if goal is None:
+                    walks_skipped_clearance += 1
+                    continue
+                gx, gy, _gz = goal
+                dist = math.hypot(gx - x0, gy - y0)
+                if dist < min_walk or dist > max_walk:
+                    continue
+                pts, _face = _build_walk(x0, y0, gx, gy, start_t=1)
+                if pts is not None:
+                    away = (gx, gy)
+                    break
+        if away is None:
+            print(
+                f"[place] motion actor{pi} room{ri}: no safe walk chord — emote-only",
+                flush=True,
+            )
+
+        # Alternate home ↔ away with the same emote holds between legs.
+        target_is_away = True
         while t < n_frames:
             n_e = rng.randint(emote_frames[0], emote_frames[1])
             for _ in range(n_e):
@@ -500,81 +750,14 @@ def bake_actor_motion(
                 yaws.append(cur_yaw)
                 modes.append("emote")
                 t += 1
-            if t >= n_frames or not allow_walks or not spawn_ok:
+            if t >= n_frames or away is None or not allow_walks or not spawn_ok:
                 continue
 
-            walk_pts = None
-            face = cur_yaw
-            # Other actors currently in this room (static fallback for unbaked).
-            others_here = [
-                (float(op["xy"][0]), float(op["xy"][1]), float(op["z"]))
-                for oj, op in enumerate(placed)
-                if oj != pi and int(op["room_i"]) == ri
-            ]
-            for _try in range(12):
-                walks_attempted += 1
-                goal = sample_actor_xy(
-                    room,
-                    [(cur_x, cur_y, zf)] + others_here,
-                    rng,
-                    max_tries=40,
-                    avoid_xy=avoid,
-                    min_cam_dist=min_cam_dist,
-                )
-                if goal is None:
-                    walks_skipped_clearance += 1
-                    continue
-                gx, gy, _gz = goal
-                if not _xy_clear(gx, gy):
-                    walks_skipped_clearance += 1
-                    continue
-                dist = math.hypot(gx - cur_x, gy - cur_y)
-                if dist < min_walk or dist > max_walk:
-                    continue
-                n_w = max(
-                    walk_frames[0],
-                    min(
-                        walk_frames[1],
-                        int(dist / max(walk_speed, 1e-3) * fps),
-                    ),
-                )
-                n_w = min(n_w, n_frames - t)
-                if n_w < 4:
-                    continue
-                path_ok = True
-                pts = []
-                for k in range(1, n_w + 1):
-                    u = k / n_w
-                    x = cur_x + (gx - cur_x) * u
-                    y = cur_y + (gy - cur_y) * u
-                    frame_i = t + k - 1
-                    if any(math.hypot(x - ax, y - ay) < min_cam_dist for ax, ay in avoid):
-                        path_ok = False
-                        break
-                    if _blocked_by_actors(x, y, frame_i):
-                        path_ok = False
-                        break
-                    if not _xy_clear(x, y):
-                        path_ok = False
-                        break
-                    if segment_clear is not None:
-                        prev = pts[-1] if pts else (cur_x, cur_y)
-                        a2 = (prev[0], prev[1], zf + 0.9)
-                        b = (x, y, zf + 0.9)
-                        if not segment_clear(a2, b):
-                            path_ok = False
-                            break
-                    pts.append((x, y))
-                if path_ok and pts:
-                    walk_pts = pts
-                    face = face_yaw_from_tangent((gx - cur_x, gy - cur_y))
-                    break
-                walks_skipped_clearance += 1
-
+            dest = away if target_is_away else home
+            walk_pts, face = _build_walk(cur_x, cur_y, dest[0], dest[1], start_t=t)
             if walk_pts is None:
-                # No clear relocation — stay put and try again after another emote.
+                # Endpoint blocked this frame — hold emote and retry next cycle.
                 continue
-            # Brake: last frames freeze XY and switch to emote so NLA blends out of walk.
             n_brake = min(brake_n, max(0, len(walk_pts) // 3))
             cruise = walk_pts[: max(1, len(walk_pts) - n_brake)]
             n_turn = min(6, len(cruise))
@@ -596,6 +779,7 @@ def bake_actor_motion(
                 modes.append("emote")
                 t += 1
             cur_x, cur_y, cur_yaw = hold_x, hold_y, face
+            target_is_away = not target_is_away
         while len(xs) < n_frames:
             xs.append(cur_x)
             ys.append(cur_y)
@@ -608,11 +792,14 @@ def bake_actor_motion(
             "z": zf,
             "mode": modes[:n_frames],
             "walk_speed_mps": float(walk_speed),
+            "walk_fbx": p.get("walk_fbx"),
+            "emote": p.get("anim"),
+            "pingpong": away is not None,
         }
         print(
             f"[place] motion actor{pi} room{ri} emote={modes.count('emote')} "
-            f"walk={modes.count('walk')} spawn_ok={spawn_ok} walks={allow_walks} "
-            f"speed={walk_speed:.2f}m/s",
+            f"walk={modes.count('walk')} spawn_ok={spawn_ok} pingpong={away is not None} "
+            f"speed={walk_speed:.2f}m/s walk_fbx={p.get('walk_fbx')}",
             flush=True,
         )
     # Second pass: actors baked earlier couldn't see later peers' paths. Reject

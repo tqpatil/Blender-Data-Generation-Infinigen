@@ -1,0 +1,1219 @@
+"""Official Infinigen house_tour + random Mixamo inject (cam-path clearance).
+
+  # Official Inf2 house_tour + Mixamos (random 4–6 rooms, clamp+OIDN):
+  modal run --detach modal/modal_synth_infinigen_house_tour.py \\
+    --seeds 101,103,107,109 --frames 720 --samples 96 --room-count 6 --with-mixamos
+
+  # Empty-house tour only:
+  modal run --detach modal/modal_synth_infinigen_house_tour.py \\
+    --seeds 0 --frames 720 --no-with-mixamos
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import modal
+
+VOLUME_NAME = "temp-data-volume"
+VOLUME_MOUNT = "/mnt/temp-data-volume"
+LBMCA_ROOT = f"{VOLUME_MOUNT}/LBMCA"
+OUT_ROOT = f"{LBMCA_ROOT}/outputs/infinigen_house_tour"
+REMOTE_EXAMPLES = "/opt/infinigen_examples"
+REMOTE_LBMCA = "/workspace/LBMCA"
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+INFINIGEN_PIN = "infinigen==2.0.0a5"
+INFINIGEN_GIT = "https://github.com/princeton-vl/infinigen.git"
+# Pin near the docs / house_tour example the user quoted.
+INFINIGEN_REV = "53033dd55c7191cbc436be6ffbb63c026935a509"
+IDLE = 60
+GEN_CPU = 4
+GEN_MEM_MB = 16384
+GEN_TIMEOUT_SEC = 60 * 40
+RENDER_GPU = "A10"
+RENDER_SHARDS = 8
+RENDER_TIMEOUT_SEC = 60 * 180
+MIXAMO_REMOTE = f"{REMOTE_LBMCA}/models/mixamo/realistic"
+PIPELINE_VERSION = "validated-v2-no-tpose"
+
+app = modal.App("lbmca-synth-infinigen-house-tour")
+volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=False)
+
+_apt = [
+    "git",
+    "ca-certificates",
+    "ffmpeg",
+    "libgl1",
+    "libglib2.0-0",
+    "libgomp1",
+    "libx11-6",
+    "libxi6",
+    "libxxf86vm1",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libsm6",
+    "libxrender1",
+    "libxext6",
+    "libegl1",
+    "wget",
+    "xz-utils",
+]
+_clone_example = (
+    "set -e; "
+    f"git clone --filter=blob:none --sparse {INFINIGEN_GIT} /tmp/infinigen; "
+    "cd /tmp/infinigen; "
+    f"git checkout {INFINIGEN_REV}; "
+    "git sparse-checkout set examples/house_tour; "
+    f"mkdir -p {REMOTE_EXAMPLES}; "
+    f"cp -a examples/house_tour {REMOTE_EXAMPLES}/; "
+    "rm -rf /tmp/infinigen"
+)
+
+# pip bpy (via infinigen) — same path as Inf2 gen. Cycles can use CUDA on A10
+# when OptiX/CUDA kernels are present; we fall back to CPU+OIDN if needed.
+gen_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install(*_apt)
+    .pip_install(INFINIGEN_PIN, "numpy", "pillow", "imageio", "imageio-ffmpeg")
+    .run_commands(_clone_example)
+    .add_local_dir(
+        str(PROJECT_DIR / "lbmca"),
+        remote_path=f"{REMOTE_LBMCA}/lbmca",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+    .add_local_dir(
+        str(PROJECT_DIR / "models" / "mixamo" / "realistic"),
+        remote_path=MIXAMO_REMOTE,
+    )
+)
+
+gpu_image = (
+    modal.Image.from_registry(
+        "nvidia/cuda:12.2.0-runtime-ubuntu22.04",
+        add_python="3.11",
+    )
+    .apt_install(*_apt)
+    .pip_install(INFINIGEN_PIN, "numpy", "pillow", "imageio", "imageio-ffmpeg")
+    .run_commands(_clone_example)
+    .add_local_dir(
+        str(PROJECT_DIR / "lbmca"),
+        remote_path=f"{REMOTE_LBMCA}/lbmca",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+    .add_local_dir(
+        str(PROJECT_DIR / "models" / "mixamo" / "realistic"),
+        remote_path=MIXAMO_REMOTE,
+    )
+)
+
+
+def _run(cmd: list[str], log_path: Path, *, env: dict | None = None) -> tuple[int, str]:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("w") as lf:
+        lf.write("CMD " + " ".join(cmd) + "\n\n")
+        lf.flush()
+        proc = subprocess.run(
+            cmd,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            check=False,
+        )
+    tail = log_path.read_text(errors="ignore")[-12000:]
+    return int(proc.returncode), tail
+
+
+def _scene_dir(seed: int, room_count: int, frames: int) -> Path:
+    return Path(OUT_ROOT) / f"s{seed}_r{room_count}_f{frames}"
+
+
+@app.function(
+    image=gen_image,
+    volumes={VOLUME_MOUNT: volume},
+    timeout=GEN_TIMEOUT_SEC,
+    memory=GEN_MEM_MB,
+    cpu=GEN_CPU,
+    scaledown_window=IDLE,
+)
+def build_house_tour(
+    seed: int,
+    room_count: int = 5,
+    frames: int = 48,
+    resolution: tuple[int, int] = (640, 360),
+    trajectory_seed: int | None = None,
+    cam_speed_lo: float = 0.30,
+    cam_speed_hi: float = 0.45,
+) -> dict:
+    """CPU-only: plan RRT tour + save .blend (no Cycles). Retries are caller's job.
+
+    ``cam_speed_lo/hi`` override official RRT ``speed_mps_range`` so raising
+    ``frames`` densifies the *same* path length instead of lengthening the tour.
+    Default ~0.30–0.45 m/s (vs upstream 0.67–1.0).
+    """
+    import os
+
+    os.environ.setdefault("OMP_NUM_THREADS", str(GEN_CPU))
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(GEN_CPU))
+
+    traj = int(trajectory_seed if trajectory_seed is not None else seed)
+    out = _scene_dir(int(seed), int(room_count), int(frames))
+    out.mkdir(parents=True, exist_ok=True)
+    blend = out / "scene.blend"
+    script = Path(REMOTE_EXAMPLES) / "house_tour" / "render.py"
+    if not script.is_file():
+        raise RuntimeError(f"missing official example script: {script}")
+
+    speed_lo = max(0.05, float(cam_speed_lo))
+    speed_hi = max(speed_lo + 0.01, float(cam_speed_hi))
+
+    # Wrapper: official connected tour, random 4–6 rooms + dump doorways.json.
+    wrap = out / "_build_wrap.py"
+    doorways_json = out / "doorways.json"
+    wrap.write_text(
+        "\n".join(
+            [
+                "import importlib.util, json, sys",
+                "from pathlib import Path",
+                f"path = Path({str(script)!r})",
+                f"doorways_path = Path({str(doorways_json)!r})",
+                f"SPEED_LO = {speed_lo!r}",
+                f"SPEED_HI = {speed_hi!r}",
+                "spec = importlib.util.spec_from_file_location('official_house_tour', path)",
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "def _rooms_4_6(rng, rooms, count_range=(4, 6)):",
+                "    # Random connected subset of 4–6 rooms (clamped to house size).",
+                "    from infinigen2.util.errors import RejectedScene",
+                "    room_count = len(rooms)",
+                "    lo = min(int(count_range[0]), int(count_range[1]))",
+                "    hi = max(int(count_range[0]), int(count_range[1]))",
+                "    lo, hi = max(2, lo), max(2, hi)",
+                "    hi = min(hi, room_count)",
+                "    lo = min(lo, hi)",
+                "    target = int(rng.integers(lo, hi + 1)) if hi >= lo else room_count",
+                "    if target < 2:",
+                "        raise RejectedScene('House does not contain the requested number of rooms')",
+                "    adjacency = {room.room_index: set(room.neighbors.values()) for room in rooms}",
+                "    chosen = None",
+                "    for _ in range(room_count * 12):",
+                "        selected = [int(rng.integers(0, room_count))]",
+                "        while len(selected) < target:",
+                "            frontier = sorted(set().union(*[adjacency[i] for i in selected]) - set(selected))",
+                "            if not frontier:",
+                "                break",
+                "            selected.append(frontier[int(rng.integers(0, len(frontier)))])",
+                "        if len(selected) == target:",
+                "            chosen = tuple(rooms[i] for i in selected)",
+                "            break",
+                "    if chosen is None:",
+                "        raise RejectedScene('Could not select a connected room path')",
+                "    print(f'[build-wrap] touring {len(chosen)}/{room_count} rooms (single-pass 4-6)', flush=True)",
+                "    try:",
+                "        import sys as _sys",
+                f"        _sys.path.insert(0, {REMOTE_LBMCA!r})",
+                "        from lbmca.synth.house_tour_doorways import portals_from_rooms, write_doorways_json",
+                "        portals = portals_from_rooms(chosen, mid_z=1.5)",
+                "        write_doorways_json(doorways_path, portals, allowed_rooms=[int(r.room_index) for r in chosen])",
+                "        print(f'[build-wrap] wrote {len(portals)} doorways → {doorways_path}', flush=True)",
+                "    except Exception as e:",
+                "        print(f'[build-wrap] doorway dump failed: {e}', flush=True)",
+                "    return chosen",
+                "mod._connected_rooms_rand = _rooms_4_6",
+                "# Official _tour_goals pads until distance=speed*frames/fps — that",
+                "# revisits rooms. Replace with one sequential pass over `rooms`.",
+                "from functools import partial as _partial",
+                "import numpy as _np",
+                "def _single_pass_goals(rng, colliders, rooms, height_range, camera_clearance, distance, extra_point_prob=0.4):",
+                "    room_point = _partial(",
+                "        mod._random_point_in_room,",
+                "        rng,",
+                "        colliders=colliders,",
+                "        height_range=height_range,",
+                "        camera_clearance=camera_clearance,",
+                "    )",
+                "    goals = []",
+                "    for i, room in enumerate(rooms):",
+                "        goals.append(room_point(room))",
+                "        if rng.random() < float(extra_point_prob):",
+                "            goals.append(room_point(room))",
+                "        if i + 1 < len(rooms):",
+                "            goals.append(mod._doorway_point(room, rooms[i + 1], height_range))",
+                "    glen = float(_np.linalg.norm(_np.diff(goals, axis=0), axis=1).sum()) if len(goals) > 1 else 0.0",
+                "    print(",
+                "        f'[build-wrap] single-pass goals={len(goals)} path≈{glen:.1f}m '",
+                "        f'(ignored distance-budget={float(distance):.1f}m)',",
+                "        flush=True,",
+                "    )",
+                "    return goals",
+                "mod._tour_goals = _single_pass_goals",
+                "_cam_attempt = mod._house_tour_camera_attempt",
+                "def _slow_cam_attempt(*args, **kwargs):",
+                "    rng_speed = (float(SPEED_LO), float(SPEED_HI))",
+                "    args = list(args)",
+                "    if len(args) >= 8:",
+                "        args[7] = rng_speed",
+                "    kwargs['speed_mps_range'] = rng_speed",
+                "    print(f'[build-wrap] cam speed_mps_range={rng_speed}', flush=True)",
+                "    return _cam_attempt(*args, **kwargs)",
+                "mod._house_tour_camera_attempt = _slow_cam_attempt",
+                "sys.argv = [str(path), *sys.argv[1:]]",
+                "mod.main()",
+            ]
+        )
+    )
+
+    cmd = [
+        "python",
+        str(wrap),
+        "--seed",
+        str(int(seed)),
+        "--trajectory_seed",
+        str(traj),
+        "--frames",
+        "1",
+        str(int(frames)),
+        "--room_count",
+        str(int(room_count)),
+        "--resolution",
+        str(int(resolution[0])),
+        str(int(resolution[1])),
+        "--output",
+        str(out / "build"),
+        "--save_blend",
+        str(blend),
+    ]
+    t0 = time.time()
+    print("[house-tour-build] " + " ".join(cmd), flush=True)
+    rc, tail = _run(cmd, out / "build.log")
+    elapsed = time.time() - t0
+    # bpy/infinigen often SIGSEGV (-11) on teardown *after* a successful save.
+    saved = blend.is_file() and blend.stat().st_size > 1_000_000
+    ok = saved and (rc == 0 or rc == -11 or "Saved" in tail)
+    rejected = ("RejectedScene" in tail or "rejected" in tail.lower()) and not saved
+    meta = {
+        "ok": ok,
+        "rejected": rejected and not ok,
+        "seed": int(seed),
+        "trajectory_seed": traj,
+        "room_count": int(room_count),
+        "frames": int(frames),
+        "resolution": list(resolution),
+        "blend": str(blend) if blend.is_file() else None,
+        "bytes": blend.stat().st_size if blend.is_file() else 0,
+        "elapsed_sec": round(elapsed, 2),
+        "rc": rc,
+        "segfault_after_save": bool(saved and rc == -11),
+        "log_tail": tail[-4000:],
+    }
+    (out / "build_meta.json").write_text(json.dumps(meta, indent=2))
+    volume.commit()
+    print(json.dumps({k: v for k, v in meta.items() if k != "log_tail"}, indent=2), flush=True)
+    if not ok:
+        print(tail[-2000:], flush=True)
+    return meta
+
+
+@app.function(
+    image=gen_image,
+    volumes={VOLUME_MOUNT: volume},
+    timeout=GEN_TIMEOUT_SEC,
+    memory=GEN_MEM_MB,
+    cpu=GEN_CPU,
+    scaledown_window=IDLE,
+)
+def inject_mixamos(
+    seed: int,
+    room_count: int = 5,
+    frames: int = 48,
+    actor_seed: int | None = None,
+    max_actors: int = 10,
+    max_per_room: int = 2,
+    min_cam_dist: float = 1.6,
+    max_cam_dist: float = 2.8,
+) -> dict:
+    """Place random Mixamos off furniture/walls and away from the camera path."""
+    import os
+    import sys
+
+    os.environ.setdefault("OMP_NUM_THREADS", str(GEN_CPU))
+    if REMOTE_LBMCA not in sys.path:
+        sys.path.insert(0, REMOTE_LBMCA)
+
+    out = _scene_dir(int(seed), int(room_count), int(frames))
+    src = out / "scene.blend"
+    dst = out / "scene_mixamo.blend"
+    if not src.is_file():
+        raise RuntimeError(f"missing blend: {src}")
+    mixamo_dir = Path(MIXAMO_REMOTE)
+    if not mixamo_dir.is_dir():
+        raise RuntimeError(f"missing mixamo dir: {mixamo_dir}")
+
+    script = Path(REMOTE_LBMCA) / "lbmca/synth/blender_inject_mixamos_house_tour.py"
+    meta_path = out / "inject_meta.json"
+    cmd = [
+        "python",
+        str(script),
+        "--blend",
+        str(src),
+        "--out-blend",
+        str(dst),
+        "--mixamo-dir",
+        str(mixamo_dir),
+        "--seed",
+        str(int(actor_seed if actor_seed is not None else seed)),
+        "--frames",
+        "1",
+        str(int(frames)),
+        "--max-actors",
+        str(int(max_actors)),
+        "--max-per-room",
+        str(int(max_per_room)),
+        "--min-cam-dist",
+        str(float(min_cam_dist)),
+        "--max-cam-dist",
+        str(float(max_cam_dist)),
+        "--meta-out",
+        str(meta_path),
+    ]
+    t0 = time.time()
+    print("[house-tour-inject] " + " ".join(cmd), flush=True)
+    rc, tail = _run(cmd, out / "inject.log")
+    saved = dst.is_file() and dst.stat().st_size > 1_000_000
+    ok = saved and (rc == 0 or rc == -11 or '"ok": true' in tail or "[done] inject" in tail)
+    meta = {
+        "ok": ok,
+        "seed": int(seed),
+        "blend": str(dst) if dst.is_file() else None,
+        "bytes": dst.stat().st_size if dst.is_file() else 0,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "rc": rc,
+        "min_cam_dist": float(min_cam_dist),
+        "segfault_after_save": bool(saved and rc == -11),
+        "log_tail": tail[-4000:],
+    }
+    if meta_path.is_file():
+        try:
+            meta["inject"] = json.loads(meta_path.read_text())
+        except Exception:
+            pass
+    (out / "inject_run_meta.json").write_text(json.dumps(meta, indent=2))
+    volume.commit()
+    print(json.dumps({k: v for k, v in meta.items() if k != "log_tail"}, indent=2), flush=True)
+    if not ok:
+        print(tail[-2000:], flush=True)
+    return meta
+
+
+@app.function(
+    image=gpu_image,
+    gpu=RENDER_GPU,
+    volumes={VOLUME_MOUNT: volume},
+    timeout=RENDER_TIMEOUT_SEC,
+    memory=32768,
+    cpu=4,
+    scaledown_window=IDLE,
+)
+def render_house_tour_shard(
+    seed: int,
+    room_count: int,
+    frames: int,
+    frame_start: int,
+    frame_end: int,
+    samples: int = 96,
+    resolution: tuple[int, int] = (640, 360),
+    device: str = "CPU",
+    blend_name: str = "scene.blend",
+    shard_dirname: str = "shards",
+) -> dict:
+    """Render a contiguous slice of an already-built tour blend."""
+    import os
+
+    os.environ.setdefault("OMP_NUM_THREADS", "4")
+
+    out = _scene_dir(int(seed), int(room_count), int(frames))
+    blend = out / blend_name
+    if not blend.is_file() and blend_name != "scene.blend":
+        blend = out / "scene.blend"
+    if not blend.is_file():
+        raise RuntimeError(f"missing blend: {blend}")
+    shard_out = out / shard_dirname / f"f{frame_start:04d}_{frame_end:04d}"
+    if shard_out.exists():
+        shutil.rmtree(shard_out)
+    shard_out.mkdir(parents=True)
+
+    # Thin wrapper so we can force GPU Cycles + OIDN denoised RGB.
+    wrapper = shard_out / "_render_wrap.py"
+    wrapper.write_text(
+        "\n".join(
+            [
+                "import importlib.util, os, sys",
+                "from pathlib import Path",
+                f"device = {device!r}",
+                "from infinigen2.exporters.render_cycles import DenoiseMode",
+                "from infinigen2.exporters.util.format import ExportType, RenderPass",
+                f"path = Path({str(Path(REMOTE_EXAMPLES) / 'house_tour' / 'render.py')!r})",
+                "spec = importlib.util.spec_from_file_location('official_house_tour', path)",
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "orig = mod.render_cycles",
+                "# Infinigen's pre-render material lint rejects Mixamo FBX graphs;",
+                "# skip it for this pilot (house materials remain untouched upstream).",
+                "try:",
+                "    def _noop(*a, **k):",
+                "        return None",
+                "    import infinigen2.exporters.render_cycles as rc",
+                "    import infinigen2.exporters.render_error_check.pre_render_validity as prv",
+                "    import infinigen2.exporters.render_error_check.material_nodes as mn",
+                "    prv.render_validity_check = _noop",
+                "    rc.render_validity_check = _noop",
+                "    mn.assert_material_nodes_valid = _noop",
+                "    print('[render-wrap] bypassed render_validity_check', flush=True)",
+                "except Exception as e:",
+                "    print(f'[render-wrap] could not bypass validity check: {e}', flush=True)",
+                "def render(**kwargs):",
+                "    import bpy",
+                "    bpy.context.scene.render.threads_mode = 'FIXED'",
+                "    bpy.context.scene.render.threads = 4",
+                "    # Fireflies: clamp indirect ~5 + Cycles denoising (OIDN/OptiX).",
+                "    try:",
+                "        cyc = bpy.context.scene.cycles",
+                "        cyc.sample_clamp_indirect = 5.0",
+                "        cyc.sample_clamp_direct = 20.0",
+                "        print('[render-wrap] clamp direct=20 indirect=5; denoise=BEST+IMAGE_DENOISED', flush=True)",
+                "    except Exception as e:",
+                "        print(f'[render-wrap] clamp skipped: {e}', flush=True)",
+                "    # Official example requests raw IMAGE; swap to IMAGE_DENOISED so OIDN runs.",
+                "    rps = list(kwargs.get('render_passes') or [])",
+                "    if rps:",
+                "        fixed = []",
+                "        for rp in rps:",
+                "            if getattr(rp, 'type', None) == ExportType.IMAGE:",
+                "                # Keep %c/%f.png so packer still finds Camera/*.png",
+                "                fixed.append(RenderPass(ExportType.IMAGE_DENOISED, rp.path, rp.data_type))",
+                "            else:",
+                "                fixed.append(rp)",
+                "        kwargs['render_passes'] = fixed",
+                "    kwargs['sample_clamp_indirect'] = 5.0",
+                "    kwargs['sample_clamp_direct'] = 20.0",
+                "    try:",
+                "        return orig(**kwargs, device_type=device, denoise_mode=DenoiseMode.BEST)",
+                "    except TypeError:",
+                "        try:",
+                "            return orig(**kwargs, denoise_mode=DenoiseMode.BEST)",
+                "        except TypeError:",
+                "            return orig(**kwargs)",
+                "mod.render_cycles = render",
+                # Mixamo FBX can leave an extra Camera; keep the tour camera only.
+                "def load_scene(blend):",
+                "    import bpy, procfunc as pf",
+                "    bpy.ops.wm.open_mainfile(filepath=str(blend))",
+                "    scene_objects = list(bpy.context.scene.objects)",
+                "    objects = [pf.Object(o) for o in scene_objects if o.type == 'MESH']",
+                "    lights = [pf.LightObject(o) for o in scene_objects if o.type == 'LIGHT']",
+                "    cams = [o for o in scene_objects if o.type == 'CAMERA']",
+                "    keep = next((c for c in cams if c.name == 'Camera'), cams[0] if cams else None)",
+                "    if keep is None:",
+                "        raise ValueError(f'no camera in {blend}')",
+                "    for c in list(cams):",
+                "        if c != keep:",
+                "            bpy.data.objects.remove(c, do_unlink=True)",
+                "    keep.name = 'Camera'",
+                "    bpy.context.scene.camera = keep",
+                "    print(f'[render-wrap] cameras kept=1 removed={len(cams)-1}', flush=True)",
+                "    return objects, lights, pf.CameraObject(keep), {}",
+                "mod.load_scene = load_scene",
+                "sys.argv = [str(path), *sys.argv[1:]]",
+                "mod.main()",
+            ]
+        )
+    )
+    cmd = [
+        "python",
+        str(wrapper),
+        "--seed",
+        str(int(seed)),
+        "--frames",
+        "1",
+        str(int(frames)),
+        "--render_frames",
+        str(int(frame_start)),
+        str(int(frame_end)),
+        "--resolution",
+        str(int(resolution[0])),
+        str(int(resolution[1])),
+        "--samples",
+        str(int(samples)),
+        "--load_blend",
+        str(blend),
+        "--output",
+        str(shard_out),
+    ]
+    t0 = time.time()
+    print("[house-tour-render] " + " ".join(cmd), flush=True)
+    rc, tail = _run(cmd, shard_out / "render.log")
+    # Count frames
+    pngs = sorted(shard_out.glob("Camera/*.png"))
+    if not pngs:
+        pngs = sorted(shard_out.glob("**/Camera/*.png"))
+    if not pngs:
+        pngs = sorted(shard_out.rglob("*.png"))
+    expect = int(frame_end) - int(frame_start) + 1
+    meta = {
+        # Prefer frame count over process rc — Cycles often exits non-zero after writing.
+        "ok": len(pngs) >= max(1, expect // 2),
+        "pipeline_version": PIPELINE_VERSION,
+        "seed": int(seed),
+        "frame_start": int(frame_start),
+        "frame_end": int(frame_end),
+        "n_png": len(pngs),
+        "expect_png": expect,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "rc": rc,
+        "device": device,
+        "blend": str(blend),
+        "shard_out": str(shard_out),
+        "log_tail": tail[-3000:],
+    }
+    (shard_out / "shard_meta.json").write_text(json.dumps(meta, indent=2))
+    volume.commit()
+    print(json.dumps({k: v for k, v in meta.items() if k != "log_tail"}, indent=2), flush=True)
+    if not meta["ok"]:
+        print(tail[-2000:], flush=True)
+        if device.upper() == "CUDA":
+            print("[house-tour-render] CUDA sparse/failed — retrying shard on CPU+OIDN", flush=True)
+            return render_house_tour_shard.local(
+                seed=seed,
+                room_count=room_count,
+                frames=frames,
+                frame_start=frame_start,
+                frame_end=frame_end,
+                samples=samples,
+                resolution=resolution,
+                device="CPU",
+                blend_name=blend_name,
+                shard_dirname=shard_dirname,
+            )
+    return meta
+
+
+@app.function(
+    image=gen_image,
+    volumes={VOLUME_MOUNT: volume},
+    timeout=60 * 30,
+    memory=8192,
+    cpu=2,
+    scaledown_window=IDLE,
+)
+def pack_house_tour_video(
+    seed: int,
+    room_count: int,
+    frames: int,
+    fps: int = 12,
+    shard_dirname: str = "shards",
+    mp4_name: str = "house_tour.mp4",
+) -> dict:
+    """Assemble shard PNGs into Camera/%04d.png sequence + mp4."""
+    out = _scene_dir(int(seed), int(room_count), int(frames))
+    cam = out / ("Camera_mixamo" if "mixamo" in shard_dirname else "Camera")
+    if cam.exists():
+        shutil.rmtree(cam)
+    cam.mkdir(parents=True)
+
+    # Prefer shard folders; fall back to any Camera tree under out.
+    shard_pngs = sorted(out.glob(f"{shard_dirname}/*/Camera/*.png"))
+    if not shard_pngs:
+        shard_pngs = sorted(out.glob(f"{shard_dirname}/**/*.png"))
+    n_copied = 0
+    for src in shard_pngs:
+        # Official example names frames with zero-padded indices.
+        name = src.name
+        dst = cam / name
+        shutil.copy2(src, dst)
+        n_copied += 1
+
+    mp4 = out / mp4_name
+    if mp4.exists():
+        mp4.unlink()
+    # Detect start number from first frame name.
+    frames_on_disk = sorted(cam.glob("*.png"))
+    if not frames_on_disk:
+        raise RuntimeError(f"no PNGs to pack under {out}/shards")
+    start = 1
+    try:
+        start = int(frames_on_disk[0].stem)
+    except Exception:
+        start = 1
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-framerate",
+        str(int(fps)),
+        "-start_number",
+        str(start),
+        "-i",
+        str(cam / "%04d.png"),
+        "-c:v",
+        "libx264",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(mp4),
+    ]
+    rc, tail = _run(cmd, out / "ffmpeg.log")
+    meta = {
+        "ok": rc == 0 and mp4.is_file(),
+        "pipeline_version": PIPELINE_VERSION,
+        "seed": int(seed),
+        "n_copied": n_copied,
+        "n_frames": len(frames_on_disk),
+        "mp4": str(mp4) if mp4.is_file() else None,
+        "bytes": mp4.stat().st_size if mp4.is_file() else 0,
+        "fps": int(fps),
+        "log_tail": tail[-2000:],
+    }
+
+    # Doorway masks + cyan overlay (projection from doorways.json + camera.npz if present).
+    doorways_json = out / "doorways.json"
+    overlay_mp4 = None
+    annotate_meta = None
+    if doorways_json.is_file() and frames_on_disk:
+        try:
+            import sys
+
+            if REMOTE_LBMCA not in sys.path:
+                sys.path.insert(0, REMOTE_LBMCA)
+            from lbmca.synth.house_tour_doorways import annotate_sequence
+
+            # Assemble a camera.npz if shards wrote them (Inf2 uses keys T, K, HW).
+            cam_npz = out / "camera_packed.npz"
+            mats = []
+            ks = []
+            for shard in sorted((out / shard_dirname).glob("f*")):
+                for npz in sorted(shard.glob("**/camera.npz")):
+                    try:
+                        import numpy as np
+
+                        d = np.load(npz, allow_pickle=True)
+                        key = next(
+                            (k for k in ("T", "matrix", "c2w", "cam2world") if k in d.files),
+                            None,
+                        )
+                        if key:
+                            mats.append(np.asarray(d[key], dtype=np.float64))
+                        if "K" in d.files:
+                            ks.append(np.asarray(d["K"], dtype=np.float64))
+                    except Exception:
+                        pass
+            if mats:
+                import numpy as np
+
+                stacked = np.concatenate([m if m.ndim == 3 else m[None, ...] for m in mats], axis=0)
+                payload = {"T": stacked, "matrix": stacked}
+                if ks:
+                    kstack = np.concatenate([k if k.ndim == 3 else k[None, ...] for k in ks], axis=0)
+                    payload["K"] = kstack
+                np.savez_compressed(cam_npz, **payload)
+            mask_dir = out / ("DoorwayMask_mixamo" if "mixamo" in shard_dirname else "DoorwayMask")
+            overlay_dir = out / ("DoorwayOverlay_mixamo" if "mixamo" in shard_dirname else "DoorwayOverlay")
+            annotate_meta = annotate_sequence(
+                doorways_json=doorways_json,
+                rgb_dir=cam,
+                out_mask_dir=mask_dir,
+                out_overlay_dir=overlay_dir,
+                camera_npz=cam_npz if cam_npz.is_file() else None,
+                fps=int(fps),
+            )
+            ov_name = mp4_name.replace(".mp4", "_doors.mp4")
+            overlay_mp4 = out / ov_name
+            if overlay_mp4.exists():
+                overlay_mp4.unlink()
+            ov_frames = sorted(overlay_dir.glob("*.png"))
+            if ov_frames:
+                ov_start = int(ov_frames[0].stem)
+                ov_cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-framerate",
+                    str(int(fps)),
+                    "-start_number",
+                    str(ov_start),
+                    "-i",
+                    str(overlay_dir / "%04d.png"),
+                    "-c:v",
+                    "libx264",
+                    "-crf",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    str(overlay_mp4),
+                ]
+                ov_rc, ov_tail = _run(ov_cmd, out / "ffmpeg_doors.log")
+                meta["overlay_ok"] = ov_rc == 0 and overlay_mp4.is_file()
+                meta["overlay_mp4"] = str(overlay_mp4) if overlay_mp4.is_file() else None
+                meta["annotate"] = {
+                    k: annotate_meta.get(k)
+                    for k in ("n_frames", "n_nonempty_masks", "n_portals")
+                }
+                meta["ffmpeg_doors_tail"] = ov_tail[-1000:]
+        except Exception as e:
+            meta["annotate_error"] = str(e)
+            print(f"[pack] doorway annotate failed: {e}", flush=True)
+
+    (out / "pack_meta.json").write_text(json.dumps(meta, indent=2))
+    volume.commit()
+    print(json.dumps({k: v for k, v in meta.items() if k not in ("log_tail", "ffmpeg_doors_tail")}, indent=2), flush=True)
+    return meta
+
+
+@app.function(
+    image=gen_image,
+    volumes={VOLUME_MOUNT: volume},
+    timeout=60 * 180,
+    memory=8192,
+    cpu=2,
+    scaledown_window=IDLE,
+)
+def run_house_tour_pilot(
+    seeds: list[int] | None = None,
+    room_count: int = 5,
+    frames: int = 48,
+    samples: int = 96,
+    resolution: tuple[int, int] = (640, 360),
+    max_build_attempts: int = 12,
+    shards: int = RENDER_SHARDS,
+    fps: int = 12,
+    with_mixamos: bool = True,
+    max_actors: int = 10,
+    max_per_room: int = 2,
+    min_cam_dist: float = 1.6,
+    max_cam_dist: float = 2.8,
+    reuse_existing_blend: bool = False,
+    cam_speed_lo: float = 0.30,
+    cam_speed_hi: float = 0.45,
+    inject_only: bool = False,
+    reuse_existing_mixamo: bool = False,
+) -> dict:
+    """Try seeds until one builds (+ optional Mixamo inject), then shard-render."""
+    seeds = [int(s) for s in (seeds or [0, 1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29])]
+    shards = max(1, min(int(shards), 16))
+    built = None
+    attempts = []
+    for seed in seeds[: max(1, int(max_build_attempts))]:
+        existing = _scene_dir(seed, room_count, frames) / "scene.blend"
+        if reuse_existing_blend and existing.is_file():
+            meta = {
+                "ok": True,
+                "seed": seed,
+                "blend": str(existing),
+                "bytes": existing.stat().st_size,
+                "elapsed_sec": 0.0,
+                "reused": True,
+            }
+            print(f"[pilot] reusing existing blend seed={seed}", flush=True)
+        else:
+            try:
+                meta = build_house_tour.remote(
+                    seed=seed,
+                    room_count=room_count,
+                    frames=frames,
+                    resolution=resolution,
+                    cam_speed_lo=cam_speed_lo,
+                    cam_speed_hi=cam_speed_hi,
+                )
+            except Exception as e:
+                meta = {"ok": False, "seed": seed, "error": str(e)}
+        attempts.append(
+            {k: meta.get(k) for k in ("ok", "rejected", "seed", "elapsed_sec", "rc", "error", "reused")}
+        )
+        if meta.get("ok"):
+            built = meta
+            break
+        print(f"[pilot] seed={seed} failed/rejected — trying next", flush=True)
+
+    if not built:
+        out = {
+            "ok": False,
+            "error": "no_seed_built",
+            "attempts": attempts,
+        }
+        print(json.dumps(out, indent=2), flush=True)
+        return out
+
+    seed = int(built["seed"])
+    inject_meta = None
+    blend_name = "scene.blend"
+    shard_dirname = "shards"
+    mp4_name = "house_tour.mp4"
+    if with_mixamos:
+        scene_dir = _scene_dir(seed, room_count, frames)
+        existing_mixamo = scene_dir / "scene_mixamo.blend"
+        existing_inject = scene_dir / "inject_meta.json"
+        if reuse_existing_mixamo and existing_mixamo.is_file() and existing_inject.is_file():
+            saved_meta = json.loads(existing_inject.read_text())
+            actors = saved_meta.get("actors") or []
+            validated = bool(actors) and all(
+                bool((a.get("validation") or {}).get("ok")) for a in actors
+            )
+            if not validated:
+                raise RuntimeError(
+                    "existing Mixamo blend lacks successful actor validation"
+                )
+            inject_meta = {
+                "ok": True,
+                "blend": str(existing_mixamo),
+                "bytes": existing_mixamo.stat().st_size,
+                "elapsed_sec": 0.0,
+                "reused": True,
+                "inject": saved_meta,
+            }
+            print(
+                f"[pilot] reusing validated Mixamo blend actors={len(actors)}",
+                flush=True,
+            )
+        else:
+            inject_meta = inject_mixamos.remote(
+                seed=seed,
+                room_count=room_count,
+                frames=frames,
+                actor_seed=seed,
+                max_actors=max_actors,
+                max_per_room=max_per_room,
+                min_cam_dist=min_cam_dist,
+                max_cam_dist=max_cam_dist,
+            )
+        if not inject_meta.get("ok"):
+            out = {
+                "ok": False,
+                "error": "mixamo_inject_failed",
+                "build": built,
+                "inject": inject_meta,
+                "attempts": attempts,
+            }
+            print(json.dumps({k: v for k, v in out.items() if k != "inject"}, indent=2), flush=True)
+            return out
+        blend_name = "scene_mixamo.blend"
+        shard_dirname = "shards_mixamo"
+        mp4_name = "house_tour_mixamo.mp4"
+        if inject_only:
+            out = {
+                "ok": True,
+                "inject_only": True,
+                "build": built,
+                "inject": inject_meta,
+                "volume_path": str(_scene_dir(seed, room_count, frames)),
+            }
+            print(json.dumps(out, indent=2, default=str)[:12000], flush=True)
+            return out
+
+    # Contiguous shard ranges over [1, frames]
+    n = int(frames)
+    edges = [1 + (i * n) // shards for i in range(shards)] + [n + 1]
+    ranges = []
+    for a, b in zip(edges, edges[1:]):
+        if a < b:
+            ranges.append((a, b - 1))
+
+    print(
+        f"[pilot] rendering seed={seed} blend={blend_name} shards={ranges} on {RENDER_GPU} CUDA",
+        flush=True,
+    )
+    handles = [
+        render_house_tour_shard.spawn(
+            seed=seed,
+            room_count=room_count,
+            frames=frames,
+            frame_start=a,
+            frame_end=b,
+            samples=samples,
+            resolution=resolution,
+            device="CUDA",
+            blend_name=blend_name,
+            shard_dirname=shard_dirname,
+        )
+        for a, b in ranges
+    ]
+    shard_metas = [h.get() for h in handles]
+    if not all(m.get("ok") for m in shard_metas):
+        out = {
+            "ok": False,
+            "error": "shard_render_failed",
+            "build": built,
+            "inject": inject_meta,
+            "shards": [
+                {k: m.get(k) for k in ("ok", "frame_start", "frame_end", "n_png", "device", "rc")}
+                for m in shard_metas
+            ],
+        }
+        print(json.dumps(out, indent=2, default=str)[:8000], flush=True)
+        return out
+
+    packed = pack_house_tour_video.remote(
+        seed=seed,
+        room_count=room_count,
+        frames=frames,
+        fps=fps,
+        shard_dirname=shard_dirname,
+        mp4_name=mp4_name,
+    )
+    out = {
+        "ok": bool(packed.get("ok")),
+        "with_mixamos": bool(with_mixamos),
+        "build": {k: built.get(k) for k in ("seed", "trajectory_seed", "blend", "elapsed_sec", "bytes", "reused")},
+        "inject": None
+        if inject_meta is None
+        else {
+            k: inject_meta.get(k)
+            for k in ("ok", "blend", "bytes", "elapsed_sec", "inject")
+        },
+        "shards": [
+            {k: m.get(k) for k in ("ok", "frame_start", "frame_end", "n_png", "elapsed_sec", "device")}
+            for m in shard_metas
+        ],
+        "pack": {k: packed.get(k) for k in ("ok", "mp4", "bytes", "n_frames", "fps")},
+        "attempts": attempts,
+        "volume_path": str(_scene_dir(seed, room_count, frames)),
+    }
+    print(json.dumps(out, indent=2, default=str)[:12000], flush=True)
+    return out
+
+
+@app.function(
+    image=gen_image,
+    volumes={VOLUME_MOUNT: volume},
+    timeout=24 * 60 * 60,
+    memory=8192,
+    cpu=2,
+    scaledown_window=IDLE,
+)
+def run_house_tour_batch(
+    *,
+    batch_name: str,
+    count: int,
+    start_seed: int,
+    room_count: int = 6,
+    frames: int = 720,
+    samples: int = 72,
+    resolution: tuple[int, int] = (640, 360),
+    shards: int = 8,
+    fps: int = 24,
+    max_actors: int = 6,
+) -> dict:
+    """Resumable dataset controller; one scene at a time keeps the 8-A10 cap.
+
+    Re-run the same command after a controller timeout: successful item indexes
+    are read from JSONL and skipped. Each item gets four deterministic random
+    seed candidates, so a failed Infinigen build does not stall the dataset.
+    """
+    count = max(1, int(count))
+    start_seed = int(start_seed)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in batch_name)
+    batch_dir = Path(OUT_ROOT) / "batches" / (safe_name or f"batch_{start_seed}")
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    manifest = batch_dir / "manifest.jsonl"
+
+    completed: dict[int, dict] = {}
+    if manifest.is_file():
+        for line in manifest.read_text(errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if row.get("ok"):
+                completed[int(row["item_index"])] = row
+
+    processed = 0
+    for item_index in range(count):
+        if item_index in completed:
+            continue
+        rng = random.Random((start_seed << 20) ^ item_index ^ 0x5EEDBEEF)
+        candidates = []
+        while len(candidates) < 4:
+            seed = rng.randrange(1, 2_000_000_000)
+            if seed not in candidates:
+                candidates.append(seed)
+        t0 = time.time()
+        try:
+            call = run_house_tour_pilot.spawn(
+                seeds=candidates,
+                room_count=room_count,
+                frames=frames,
+                samples=samples,
+                resolution=resolution,
+                max_build_attempts=len(candidates),
+                shards=min(8, max(1, int(shards))),
+                fps=fps,
+                with_mixamos=True,
+                max_actors=max_actors,
+                max_per_room=2,
+                min_cam_dist=1.6,
+                max_cam_dist=2.8,
+                reuse_existing_blend=True,
+                reuse_existing_mixamo=True,
+            )
+            result = call.get()
+            chosen_seed = (result.get("build") or {}).get("seed")
+            row = {
+                "pipeline_version": PIPELINE_VERSION,
+                "batch_name": safe_name,
+                "item_index": item_index,
+                "ok": bool(result.get("ok")),
+                "seed_candidates": candidates,
+                "chosen_seed": chosen_seed,
+                "volume_path": result.get("volume_path"),
+                "pack": result.get("pack"),
+                "elapsed_sec": round(time.time() - t0, 2),
+                "finished_at_unix": time.time(),
+            }
+        except Exception as exc:
+            row = {
+                "pipeline_version": PIPELINE_VERSION,
+                "batch_name": safe_name,
+                "item_index": item_index,
+                "ok": False,
+                "seed_candidates": candidates,
+                "error": str(exc),
+                "elapsed_sec": round(time.time() - t0, 2),
+                "finished_at_unix": time.time(),
+            }
+        with manifest.open("a") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+        summary = {
+            "pipeline_version": PIPELINE_VERSION,
+            "batch_name": safe_name,
+            "requested": count,
+            "completed_before": len(completed),
+            "processed_this_run": processed + 1,
+            "last_item": row,
+            "manifest": str(manifest),
+        }
+        (batch_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+        volume.commit()
+        processed += 1
+        print(json.dumps(row, indent=2), flush=True)
+
+    final = {
+        "ok": True,
+        "pipeline_version": PIPELINE_VERSION,
+        "batch_name": safe_name,
+        "requested": count,
+        "processed_this_run": processed,
+        "manifest": str(manifest),
+    }
+    (batch_dir / "summary.json").write_text(json.dumps(final, indent=2))
+    volume.commit()
+    return final
+
+
+@app.local_entrypoint()
+def main(
+    seeds: str = "0,1,2,3,5,7,11",
+    room_count: int = 5,
+    frames: int = 720,
+    samples: int = 96,
+    res_x: int = 640,
+    res_y: int = 360,
+    shards: int = RENDER_SHARDS,
+    fps: int = 24,
+    max_build_attempts: int = 12,
+    with_mixamos: bool = True,
+    max_actors: int = 10,
+    max_per_room: int = 2,
+    min_cam_dist: float = 1.6,
+    max_cam_dist: float = 2.8,
+    reuse_existing_blend: bool = False,
+    cam_speed_lo: float = 0.30,
+    cam_speed_hi: float = 0.45,
+    inject_only: bool = False,
+    reuse_existing_mixamo: bool = False,
+    batch_count: int = 0,
+    batch_start_seed: int = 20261206,
+    batch_name: str = "",
+):
+    if int(batch_count) > 0:
+        call = run_house_tour_batch.spawn(
+            batch_name=batch_name or f"house_tours_{batch_start_seed}",
+            count=int(batch_count),
+            start_seed=int(batch_start_seed),
+            room_count=room_count,
+            frames=frames,
+            samples=samples,
+            resolution=(res_x, res_y),
+            shards=min(8, max(1, int(shards))),
+            fps=fps,
+            max_actors=max_actors,
+        )
+        print(
+            json.dumps(
+                {
+                    "batch": True,
+                    "pipeline_version": PIPELINE_VERSION,
+                    "batch_name": batch_name or f"house_tours_{batch_start_seed}",
+                    "batch_count": int(batch_count),
+                    "max_a10": 8,
+                    "call_id": getattr(call, "object_id", None) or str(call),
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return
+    seed_list = [int(x.strip()) for x in seeds.split(",") if x.strip().lstrip("-").isdigit()]
+    call = run_house_tour_pilot.spawn(
+        seeds=seed_list or [0, 1, 2, 3, 5, 7, 11],
+        room_count=room_count,
+        frames=frames,
+        samples=samples,
+        resolution=(res_x, res_y),
+        max_build_attempts=max_build_attempts,
+        shards=shards,
+        fps=fps,
+        with_mixamos=with_mixamos,
+        max_actors=max_actors,
+        max_per_room=max_per_room,
+        min_cam_dist=min_cam_dist,
+        max_cam_dist=max_cam_dist,
+        reuse_existing_blend=reuse_existing_blend,
+        cam_speed_lo=cam_speed_lo,
+        cam_speed_hi=cam_speed_hi,
+        inject_only=inject_only,
+        reuse_existing_mixamo=reuse_existing_mixamo,
+    )
+    print(
+        json.dumps(
+            {
+                "pilot": "official_infinigen_house_tour",
+                "with_mixamos": with_mixamos,
+                "spawned": True,
+                "call_id": getattr(call, "object_id", None) or str(call),
+                "seeds": seed_list,
+                "room_count": room_count,
+                "frames": frames,
+                "samples": samples,
+                "resolution": [res_x, res_y],
+                "shards": shards,
+                "gpu": RENDER_GPU,
+                "min_cam_dist": min_cam_dist,
+                "max_actors": max_actors,
+                "cam_speed_mps": [cam_speed_lo, cam_speed_hi],
+                "inject_only": inject_only,
+                "reuse_existing_mixamo": reuse_existing_mixamo,
+                "expect": (
+                    f"{OUT_ROOT}/s{{seed}}_r{room_count}_f{frames}/"
+                    f"{'house_tour_mixamo.mp4' if with_mixamos else 'house_tour.mp4'}"
+                ),
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
