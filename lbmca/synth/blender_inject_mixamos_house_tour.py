@@ -670,14 +670,23 @@ def _find_wander_path(
             poly = clean
             if len(poly) >= 2:
                 forward = True
-                while total < target_m and len(legs) < max(max_legs * 2, 48):
+                max_ping_legs = max(int(max_legs) * 4, 96)
+                while total < target_m and len(legs) < max_ping_legs:
                     seq = poly if forward else list(reversed(poly))
-                    added = False
+                    # Start only at a vertex matching the current endpoint.
+                    start_i = None
                     for i in range(len(seq) - 1):
+                        if math.hypot(seq[i][0] - cx, seq[i][1] - cy) <= 0.05:
+                            start_i = i
+                            break
+                    if start_i is None:
+                        break
+                    added = False
+                    for i in range(start_i, len(seq) - 1):
                         a, b = seq[i], seq[i + 1]
                         wm = math.hypot(b[0] - a[0], b[1] - a[1])
                         if wm < 0.65:
-                            continue
+                            break
                         if not _chord_clear(
                             a[0],
                             a[1],
@@ -694,7 +703,8 @@ def _find_wander_path(
                             radius=radius,
                             min_wall_clearance_fn=min_wall_clearance_fn,
                         ):
-                            continue
+                            # Stop this direction; never skip to a non-adjacent segment.
+                            break
                         legs.append((a[0], a[1], b[0], b[1], float(wm)))
                         total += float(wm)
                         cx, cy = float(b[0]), float(b[1])
@@ -752,10 +762,12 @@ def _find_wander_path(
     if legs and total >= 1.2 and total < target_m:
         base_legs = list(legs)
         reverse_phase = True
-        while total < target_m and len(legs) < max(max_legs * 2, 48):
+        max_ping_legs = max(int(max_legs) * 4, 96)
+        while total < target_m and len(legs) < max_ping_legs:
             added = False
             seq = list(reversed(base_legs)) if reverse_phase else list(base_legs)
             cur_x, cur_y = float(legs[-1][2]), float(legs[-1][3])
+            started = False
             for ax, ay, bx, by, wm in seq:
                 if reverse_phase:
                     start, end = (bx, by), (ax, ay)
@@ -763,6 +775,8 @@ def _find_wander_path(
                     start, end = (ax, ay), (bx, by)
                 # Require continuity with the current path endpoint.
                 if math.hypot(start[0] - cur_x, start[1] - cur_y) > 0.05:
+                    if started:
+                        break
                     continue
                 if not _forward_headroom_ok(
                     end[0],
@@ -774,22 +788,29 @@ def _find_wander_path(
                     floor_hit_ok=floor_hit_ok,
                     radius=radius,
                 ):
+                    if started:
+                        break
                     continue
                 if min_wall_clearance_fn is not None:
                     if float(min_wall_clearance_fn(end[0], end[1], float(z_hit))) < max(
                         0.55, float(radius) * 0.75
                     ):
+                        if started:
+                            break
                         continue
                 legs.append((start[0], start[1], end[0], end[1], float(wm)))
                 total += float(wm)
                 cur_x, cur_y = float(end[0]), float(end[1])
                 added = True
+                started = True
                 if total >= target_m:
                     break
             if not added:
                 break
             reverse_phase = not reverse_phase
 
+    if legs and not legs_are_continuous(legs):
+        return None
     # Accept partial open routes (>=3.5m or >=35% of target) and hold facing open space.
     min_accept = min(target_m, max(3.5, 0.35 * target_m))
     if not legs or total < min_accept:
@@ -805,6 +826,21 @@ def legs_are_continuous(legs, *, tol: float = 1e-3) -> bool:
         if math.hypot(float(b[0]) - float(a[2]), float(b[1]) - float(a[3])) > float(tol):
             return False
     return True
+
+
+def max_baked_step_m(xs, ys) -> float:
+    """Largest consecutive XY step in a baked root track."""
+    peak = 0.0
+    for i in range(1, min(len(xs), len(ys))):
+        step = math.hypot(float(xs[i]) - float(xs[i - 1]), float(ys[i]) - float(ys[i - 1]))
+        if step > peak:
+            peak = step
+    return float(peak)
+
+
+def max_allowed_bake_step_m(walk_speed: float, fps: float) -> float:
+    """Reject teleports: allow small overshoot above nominal per-frame walk step."""
+    return float(max(0.08, 2.5 * float(walk_speed) / max(float(fps), 1e-3)))
 
 
 def _bake_wander_track(
@@ -1067,6 +1103,19 @@ def _validate_final_actor(
             error, error_frame = "detached_or_short_root_motion", 0
         if error is None and max_turn > math.radians(5.0):
             error, error_frame = "excessive_turn_rate", 0
+        max_root_step = 0.0
+        teleport_frame = None
+        for i in range(1, len(root_xy)):
+            step = math.hypot(
+                float(root_xy[i][0]) - float(root_xy[i - 1][0]),
+                float(root_xy[i][1]) - float(root_xy[i - 1][1]),
+            )
+            if step > max_root_step:
+                max_root_step = step
+                teleport_frame = i
+        # Hard reject teleports (~meters); nominal walk step is ~walk_speed/fps.
+        if error is None and role == "walker" and max_root_step > 0.12:
+            error, error_frame = "root_teleport", int(teleport_frame or 0)
         return {
             "ok": error is None,
             "error": error,
@@ -1083,6 +1132,7 @@ def _validate_final_actor(
             ),
             "moving_frame_ratio": moving_ratio,
             "max_turn_deg_per_frame": math.degrees(max_turn),
+            "max_root_step_m": round(float(max_root_step), 4),
             "root_distance_m": sum(
                 math.hypot(b[0] - a[0], b[1] - a[1])
                 for a, b in zip(root_xy, root_xy[1:])
@@ -1675,6 +1725,28 @@ def main():
                 fps=fps,
                 hold_yaw=hold_yaw,
             )
+            max_step = max_baked_step_m(xs, ys)
+            step_limit = max_allowed_bake_step_m(walk_speed, fps)
+            if (not legs_are_continuous(legs)) or max_step > step_limit:
+                rejects["teleport"] = rejects.get("teleport", 0) + 1
+                print(
+                    f"[inject] reject walker {fbx.stem}: teleport "
+                    f"continuous={legs_are_continuous(legs)} "
+                    f"max_step={max_step:.4f}>{step_limit:.4f}",
+                    flush=True,
+                )
+                _delete_actor(arm, meshes, None)
+                continue
+            # Prefer nearly full-clip motion; short holds only when open graph is exhausted.
+            if int(n_move) < int(0.95 * n_out):
+                rejects["short_walk"] = rejects.get("short_walk", 0) + 1
+                print(
+                    f"[inject] reject walker {fbx.stem}: short walk "
+                    f"n_move={n_move}/{n_out}",
+                    flush=True,
+                )
+                _delete_actor(arm, meshes, None)
+                continue
             # Configure skeletal NLA first; root motion lives on a separate Empty.
             set_actor_on_path(arm, meshes, (xs[0], ys[0]), floor_z, yaw=float(yaws[0]))
             nla_meta = configure_walker_nla(
@@ -1731,15 +1803,7 @@ def main():
                         for kp in fc.keyframe_points:
                             kp.interpolation = "LINEAR"
             ex, ey = xs[min(n_move - 1, len(xs) - 1)], ys[min(n_move - 1, len(ys) - 1)]
-            # Continuity diagnostics: detect teleports in baked root XY.
-            max_step = 0.0
-            for i in range(1, len(xs)):
-                step = math.hypot(float(xs[i]) - float(xs[i - 1]), float(ys[i]) - float(ys[i - 1]))
-                if step > max_step:
-                    max_step = step
-            hold_ok = int(n_move) < int(n_out) and abs(float(xs[-1]) - float(ex)) < 1e-3 and abs(
-                float(ys[-1]) - float(ey)
-            ) < 1e-3
+            hold_at_end = int(n_move) < int(n_out)
             walk_meta = {
                 "enabled": True,
                 "mode": "validated_wander",
@@ -1747,7 +1811,7 @@ def main():
                 "n_legs": len(legs),
                 "legs_continuous": bool(legs_are_continuous(legs)),
                 "max_baked_step_m": round(float(max_step), 4),
-                "hold_at_end": bool(hold_ok or int(n_move) >= int(n_out)),
+                "hold_at_end": bool(hold_at_end),
                 "endpoint": [float(ex), float(ey)],
                 "n_move_frames": int(n_move),
                 "walk_speed_mps": walk_speed,
