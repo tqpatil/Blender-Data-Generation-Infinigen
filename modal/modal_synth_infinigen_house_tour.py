@@ -79,7 +79,7 @@ _clone_example = (
 gen_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install(*_apt)
-    .pip_install(INFINIGEN_PIN, "numpy", "pillow", "imageio", "imageio-ffmpeg")
+    .pip_install(INFINIGEN_PIN, "numpy", "pillow", "imageio", "imageio-ffmpeg", "torch")
     .run_commands(_clone_example)
     .add_local_dir(
         str(PROJECT_DIR / "lbmca"),
@@ -98,7 +98,7 @@ gpu_image = (
         add_python="3.11",
     )
     .apt_install(*_apt)
-    .pip_install(INFINIGEN_PIN, "numpy", "pillow", "imageio", "imageio-ffmpeg")
+    .pip_install(INFINIGEN_PIN, "numpy", "pillow", "imageio", "imageio-ffmpeg", "torch")
     .run_commands(_clone_example)
     .add_local_dir(
         str(PROJECT_DIR / "lbmca"),
@@ -245,7 +245,7 @@ def build_house_tour(
                 "        import sys as _sys",
                 f"        _sys.path.insert(0, {REMOTE_LBMCA!r})",
                 "        from lbmca.synth.house_tour_doorways import portals_from_rooms, room_records_from_rooms, write_doorways_json",
-                "        portals = portals_from_rooms(chosen, mid_z=1.5)",
+                "        portals = portals_from_rooms(chosen)",
                 "        room_records = room_records_from_rooms(chosen)",
                 "        write_doorways_json(",
                 "            doorways_path,",
@@ -983,57 +983,63 @@ def pack_house_tour_video(
         "log_tail": tail[-2000:],
     }
 
-    # Doorway masks + cyan overlay (projection from doorways.json + camera.npz if present).
+    # Occlusion-aware doorway masks + overlay video + stacked 0/1 PyTorch tensor (.pt).
     doorways_json = out / "doorways.json"
     overlay_mp4 = None
     annotate_meta = None
+    tensor_path = out / (
+        "doorway_masks_mixamo.pt" if "mixamo" in shard_dirname else "doorway_masks.pt"
+    )
+    blend_for_masks = out / ("scene_mixamo.blend" if "mixamo" in shard_dirname else "scene.blend")
+    if not blend_for_masks.is_file():
+        blend_for_masks = out / "scene.blend"
     if doorways_json.is_file() and frames_on_disk:
         try:
-            import sys
-
-            if REMOTE_LBMCA not in sys.path:
-                sys.path.insert(0, REMOTE_LBMCA)
-            from lbmca.synth.house_tour_doorways import annotate_sequence
-
-            # Assemble a camera.npz if shards wrote them (Inf2 uses keys T, K, HW).
-            cam_npz = out / "camera_packed.npz"
-            mats = []
-            ks = []
-            for shard in sorted((out / shard_dirname).glob("f*")):
-                for npz in sorted(shard.glob("**/camera.npz")):
-                    try:
-                        import numpy as np
-
-                        d = np.load(npz, allow_pickle=True)
-                        key = next(
-                            (k for k in ("T", "matrix", "c2w", "cam2world") if k in d.files),
-                            None,
-                        )
-                        if key:
-                            mats.append(np.asarray(d[key], dtype=np.float64))
-                        if "K" in d.files:
-                            ks.append(np.asarray(d["K"], dtype=np.float64))
-                    except Exception:
-                        pass
-            if mats:
-                import numpy as np
-
-                stacked = np.concatenate([m if m.ndim == 3 else m[None, ...] for m in mats], axis=0)
-                payload = {"T": stacked, "matrix": stacked}
-                if ks:
-                    kstack = np.concatenate([k if k.ndim == 3 else k[None, ...] for k in ks], axis=0)
-                    payload["K"] = kstack
-                np.savez_compressed(cam_npz, **payload)
             mask_dir = out / ("DoorwayMask_mixamo" if "mixamo" in shard_dirname else "DoorwayMask")
             overlay_dir = out / ("DoorwayOverlay_mixamo" if "mixamo" in shard_dirname else "DoorwayOverlay")
-            annotate_meta = annotate_sequence(
-                doorways_json=doorways_json,
-                rgb_dir=cam,
-                out_mask_dir=mask_dir,
-                out_overlay_dir=overlay_dir,
-                camera_npz=cam_npz if cam_npz.is_file() else None,
-                fps=int(fps),
-            )
+            mask_meta_path = out / "doorway_mask_meta.json"
+            if blend_for_masks.is_file():
+                mask_script = Path(REMOTE_LBMCA) / "lbmca/synth/blender_render_doorway_masks.py"
+                m_cmd = [
+                    "python",
+                    str(mask_script),
+                    "--blend",
+                    str(blend_for_masks),
+                    "--doorways-json",
+                    str(doorways_json),
+                    "--rgb-dir",
+                    str(cam),
+                    "--out-mask-dir",
+                    str(mask_dir),
+                    "--out-overlay-dir",
+                    str(overlay_dir),
+                    "--out-tensor",
+                    str(tensor_path),
+                    "--meta-out",
+                    str(mask_meta_path),
+                ]
+                print("[pack-doorways] " + " ".join(m_cmd), flush=True)
+                m_rc, m_tail = _run(m_cmd, out / "doorway_masks.log")
+                if mask_meta_path.is_file():
+                    annotate_meta = json.loads(mask_meta_path.read_text())
+                else:
+                    annotate_meta = {"ok": False, "rc": m_rc, "log_tail": m_tail[-1500:]}
+            else:
+                import sys
+
+                if REMOTE_LBMCA not in sys.path:
+                    sys.path.insert(0, REMOTE_LBMCA)
+                from lbmca.synth.house_tour_doorways import annotate_sequence
+
+                annotate_meta = annotate_sequence(
+                    doorways_json=doorways_json,
+                    rgb_dir=cam,
+                    out_mask_dir=mask_dir,
+                    out_overlay_dir=overlay_dir,
+                    camera_npz=None,
+                    fps=int(fps),
+                )
+
             ov_name = mp4_name.replace(".mp4", "_doors.mp4")
             overlay_mp4 = out / ov_name
             if overlay_mp4.exists():
@@ -1063,10 +1069,12 @@ def pack_house_tour_video(
                 ov_rc, ov_tail = _run(ov_cmd, out / "ffmpeg_doors.log")
                 meta["overlay_ok"] = ov_rc == 0 and overlay_mp4.is_file()
                 meta["overlay_mp4"] = str(overlay_mp4) if overlay_mp4.is_file() else None
-                meta["annotate"] = {
-                    k: annotate_meta.get(k)
-                    for k in ("n_frames", "n_nonempty_masks", "n_portals")
-                }
+                meta["doorway_masks_pt"] = str(tensor_path) if tensor_path.is_file() else None
+                if isinstance(annotate_meta, dict):
+                    meta["annotate"] = {
+                        k: annotate_meta.get(k)
+                        for k in ("ok", "occlusion_aware", "n_frames", "n_nonempty_masks", "n_portals", "tensor")
+                    }
                 meta["ffmpeg_doors_tail"] = ov_tail[-1000:]
         except Exception as e:
             meta["annotate_error"] = str(e)
@@ -1105,6 +1113,7 @@ def run_house_tour_pilot(
     cam_speed_hi: float = 0.0,
     inject_only: bool = False,
     reuse_existing_mixamo: bool = False,
+    require_walker: bool = False,
 ) -> dict:
     """Try seeds until one completes build (+ Mixamo) + shard-render + pack."""
     seeds = [int(s) for s in (seeds or [0, 1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29])]
@@ -1211,6 +1220,19 @@ def run_house_tour_pilot(
                     flush=True,
                 )
                 continue
+            if require_walker:
+                actors = inj.get("actors") or []
+                has_walker = any(
+                    a.get("role") == "walker"
+                    and float(((a.get("walk") or {}).get("moved_m") or 0.0)) > 0.5
+                    for a in actors
+                )
+                if not has_walker:
+                    print(
+                        f"[pilot] seed={seed} no translating walker placed — trying next",
+                        flush=True,
+                    )
+                    continue
             blend_name = "scene_mixamo.blend"
             shard_dirname = "shards_mixamo"
             mp4_name = "house_tour_mixamo.mp4"
@@ -1445,6 +1467,7 @@ def main(
     cam_speed_hi: float = 0.0,
     inject_only: bool = False,
     reuse_existing_mixamo: bool = False,
+    require_walker: bool = False,
     batch_count: int = 0,
     batch_start_seed: int = 20261206,
     batch_name: str = "",
@@ -1497,6 +1520,7 @@ def main(
         cam_speed_hi=cam_speed_hi,
         inject_only=inject_only,
         reuse_existing_mixamo=reuse_existing_mixamo,
+        require_walker=require_walker,
     )
     print(
         json.dumps(

@@ -1,0 +1,196 @@
+"""Render pixel-exact, occlusion-aware doorway masks + overlay + .pt tensor in Blender.
+
+Uses the exact animated camera and scene BVH (walls, furniture, Mixamo actors)
+from ``scene_mixamo.blend`` to test visibility of each doorway portal per frame:
+- Fully blocked by a wall/object -> 0
+- Partially blocked by furniture/actor -> only visible pixels = 1
+- Unblocked doorway opening -> 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+
+def _parse(argv=None):
+    argv = argv if argv is not None else sys.argv
+    argv = argv[argv.index("--") + 1 :] if "--" in argv else argv[1:]
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--blend", required=True)
+    ap.add_argument("--doorways-json", required=True)
+    ap.add_argument("--rgb-dir", required=True)
+    ap.add_argument("--out-mask-dir", required=True)
+    ap.add_argument("--out-overlay-dir", required=True)
+    ap.add_argument("--out-tensor", required=True)
+    ap.add_argument("--meta-out", default="")
+    ap.add_argument("--stride", type=int, default=2)
+    ap.add_argument("--depth-eps", type=float, default=0.10)
+    ap.add_argument("--alpha", type=float, default=0.38)
+    return ap.parse_args(argv)
+
+
+def _blender_intrinsics(cam, width: int, height: int) -> tuple[float, float, float, float]:
+    """Exact pinhole intrinsics from Blender camera data."""
+    lens = float(getattr(cam.data, "lens", 8.0) or 8.0)
+    sensor_w = float(getattr(cam.data, "sensor_width", 36.0) or 36.0)
+    sensor_h = float(getattr(cam.data, "sensor_height", 24.0) or 24.0)
+    fit = str(getattr(cam.data, "sensor_fit", "AUTO") or "AUTO")
+    if fit == "VERTICAL" or (fit == "AUTO" and height > width):
+        fy = height * (lens / max(1e-6, sensor_h))
+        fx = fy
+    else:
+        fx = width * (lens / max(1e-6, sensor_w))
+        fy = fx
+    cx = 0.5 * float(width)
+    cy = 0.5 * float(height)
+    return float(fx), float(fy), float(cx), float(cy)
+
+
+def main(argv=None):
+    args = _parse(argv)
+    import bpy
+    from mathutils import Vector
+    from PIL import Image
+
+    from lbmca.synth.house_tour_doorways import (
+        project_doorway_quad,
+        rasterize_polygon_with_occlusion,
+        save_doorway_masks_tensor,
+    )
+
+    blend = Path(args.blend)
+    doorways_json = Path(args.doorways_json)
+    rgb_dir = Path(args.rgb_dir)
+    out_mask_dir = Path(args.out_mask_dir)
+    out_overlay_dir = Path(args.out_overlay_dir)
+    out_tensor = Path(args.out_tensor)
+    out_mask_dir.mkdir(parents=True, exist_ok=True)
+    out_overlay_dir.mkdir(parents=True, exist_ok=True)
+
+    data = json.loads(doorways_json.read_text())
+    portals = list(data.get("doorways") or [])
+    frames = sorted(rgb_dir.glob("*.png"))
+    if not frames:
+        raise SystemExit(f"no RGB frames in {rgb_dir}")
+
+    bpy.ops.wm.open_mainfile(filepath=str(blend))
+    scene = bpy.context.scene
+    cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
+    if not cams:
+        raise SystemExit("no camera in blend")
+    cam = next((c for c in cams if c.name == "Camera"), cams[0])
+    scene.camera = cam
+
+    # Hide any doorway proxy meshes so they don't self-occlude raycasts.
+    for obj in bpy.data.objects:
+        if obj.name.startswith("LB_doorway_"):
+            obj.hide_viewport = True
+            obj.hide_render = True
+
+    first_im = Image.open(frames[0]).convert("RGB")
+    w, h = first_im.size
+    stacked = np.zeros((len(frames), h, w), dtype=np.uint8)
+    overlay_rgb = (0, 220, 255)
+    alpha = float(args.alpha)
+    n_nonempty = 0
+
+    for idx, fp in enumerate(frames):
+        try:
+            fnum = int(fp.stem)
+        except Exception:
+            fnum = idx + 1
+        scene.frame_set(fnum)
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+
+        c2w = np.asarray(cam.matrix_world, dtype=np.float64)
+        fx, fy, cx_i, cy_i = _blender_intrinsics(cam, w, h)
+
+        def _ray_blocked(origin, direction, max_dist: float) -> bool:
+            hit, _loc, _norm, _fidx, _obj, _mat = scene.ray_cast(
+                depsgraph,
+                Vector((float(origin[0]), float(origin[1]), float(origin[2]))),
+                Vector((float(direction[0]), float(direction[1]), float(direction[2]))),
+                distance=float(max_dist),
+            )
+            return bool(hit)
+
+        mask01 = np.zeros((h, w), dtype=np.uint8)
+        for p in portals:
+            poly = project_doorway_quad(
+                p,
+                c2w=c2w,
+                fx=fx,
+                fy=fy,
+                cx=cx_i,
+                cy=cy_i,
+                width=w,
+                height=h,
+                blender_cam=True,
+                min_depth=0.25,
+                max_depth=10.0,
+            )
+            if poly is None:
+                continue
+            rasterize_polygon_with_occlusion(
+                mask01,
+                p,
+                poly,
+                c2w=c2w,
+                fx=fx,
+                fy=fy,
+                cx=cx_i,
+                cy=cy_i,
+                blender_cam=True,
+                ray_blocked_fn=_ray_blocked,
+                depth_eps=float(args.depth_eps),
+                stride=int(args.stride),
+                value=1,
+            )
+
+        stacked[idx] = mask01
+        if mask01.any():
+            n_nonempty += 1
+
+        mask255 = (mask01 * 255).astype(np.uint8)
+        Image.fromarray(mask255, mode="L").save(out_mask_dir / fp.name)
+
+        im = Image.open(fp).convert("RGB")
+        if mask01.any():
+            arr = np.asarray(im, dtype=np.float32)
+            m = mask01.astype(bool)
+            for c_i, val in enumerate(overlay_rgb):
+                arr[m, c_i] = (1.0 - alpha) * arr[m, c_i] + alpha * float(val)
+            Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB").save(
+                out_overlay_dir / fp.name
+            )
+        else:
+            im.save(out_overlay_dir / fp.name)
+
+    tensor_meta = save_doorway_masks_tensor(stacked, out_tensor)
+    meta = {
+        "ok": True,
+        "occlusion_aware": True,
+        "n_frames": len(frames),
+        "n_nonempty_masks": n_nonempty,
+        "n_portals": len(portals),
+        "tensor": tensor_meta,
+        "mask_dir": str(out_mask_dir),
+        "overlay_dir": str(out_overlay_dir),
+    }
+    if args.meta_out:
+        Path(args.meta_out).write_text(json.dumps(meta, indent=2))
+    print(json.dumps(meta, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()
