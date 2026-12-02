@@ -44,6 +44,45 @@ def room_records_from_rooms(rooms) -> list[dict]:
     return records
 
 
+def snap_doorway_normal(
+    cx: float,
+    cy: float,
+    room_a_bounds: tuple[tuple[float, float], tuple[float, float]] | None,
+    room_b_bounds: tuple[tuple[float, float], tuple[float, float]] | None,
+    room_a_center: tuple[float, float],
+    room_b_center: tuple[float, float],
+) -> tuple[float, float]:
+    """Return axis-aligned doorway normal flush with the shared Inf2 wall.
+
+    Uses the doorway center's proximity to room X vs Y boundary edges rather
+    than room-center deltas alone (which can be rotated 90 deg for L-shaped or
+    nested rooms).
+    """
+    dx = float(room_b_center[0]) - float(room_a_center[0])
+    dy = float(room_b_center[1]) - float(room_a_center[1])
+
+    def _edge_axis(bounds) -> str | None:
+        if bounds is None:
+            return None
+        (lx, ly), (hx, hy) = bounds
+        dist_x = min(abs(float(cx) - float(lx)), abs(float(cx) - float(hx)))
+        dist_y = min(abs(float(cy) - float(ly)), abs(float(cy) - float(hy)))
+        if dist_x < dist_y - 0.05:
+            return "x"
+        if dist_y < dist_x - 0.05:
+            return "y"
+        return None
+
+    axis = _edge_axis(room_a_bounds) or _edge_axis(room_b_bounds)
+    if axis == "x":
+        return (1.0 if dx >= 0.0 else -1.0), 0.0
+    if axis == "y":
+        return 0.0, (1.0 if dy >= 0.0 else -1.0)
+    if abs(dx) >= abs(dy):
+        return (1.0 if dx >= 0.0 else -1.0), 0.0
+    return 0.0, (1.0 if dy >= 0.0 else -1.0)
+
+
 def portals_from_rooms(rooms, *, mid_z: float | None = None, width: float = 0.95, height: float = 2.05) -> list[dict]:
     """Build unique room-room doorway records from Inf2 HouseRoomResult-like objects."""
     by_idx = {int(r.room_index): r for r in rooms}
@@ -51,10 +90,12 @@ def portals_from_rooms(rooms, *, mid_z: float | None = None, width: float = 0.95
     seen: set[tuple[int, int]] = set()
     for room in rooms:
         # Room floor bbox for floor_z and wall-normal snapping.
+        room_a_bounds = None
         try:
             import procfunc as pf
 
             lo, hi = pf.ops.attr.bbox_min_max(room.floor, global_coords=True)
+            room_a_bounds = ((float(lo[0]), float(lo[1])), (float(hi[0]), float(hi[1])))
             rcx = 0.5 * (float(lo[0]) + float(hi[0]))
             rcy = 0.5 * (float(lo[1]) + float(hi[1]))
             floor_z = float(lo[2])
@@ -73,23 +114,26 @@ def portals_from_rooms(rooms, *, mid_z: float | None = None, width: float = 0.95
             cx, cy = centers[wall]
             cx, cy = float(cx), float(cy)
             nb = by_idx[b]
+            room_b_bounds = None
             try:
                 import procfunc as pf
 
                 nlo, nhi = pf.ops.attr.bbox_min_max(nb.floor, global_coords=True)
+                room_b_bounds = ((float(nlo[0]), float(nlo[1])), (float(nhi[0]), float(nhi[1])))
                 ncx = 0.5 * (float(nlo[0]) + float(nhi[0]))
                 ncy = 0.5 * (float(nlo[1]) + float(nhi[1]))
                 nfloor_z = float(nlo[2])
             except Exception:
                 ncx, ncy = cx + 1.0, cy
                 nfloor_z = floor_z
-            # Snap normal to the dominant axis between the two rooms so the
-            # doorway plane sits flush with Inf2's axis-aligned shared wall.
-            dx, dy = ncx - rcx, ncy - rcy
-            if abs(dx) >= abs(dy):
-                nx, ny = (1.0 if dx >= 0.0 else -1.0), 0.0
-            else:
-                nx, ny = 0.0, (1.0 if dy >= 0.0 else -1.0)
+            nx, ny = snap_doorway_normal(
+                cx,
+                cy,
+                room_a_bounds,
+                room_b_bounds,
+                (rcx, rcy),
+                (ncx, ncy),
+            )
             cz = float(mid_z) if mid_z is not None else float(min(floor_z, nfloor_z) + 0.5 * float(height))
             pid = len(out)
             out.append(
@@ -433,8 +477,8 @@ def rasterize_polygon_with_occlusion(
     if ray_blocked_fn is not None:
         step = max(1, int(stride))
         if step == 1:
-            # Coarse-to-fine 4x4 -> 1x1 adaptive raycasting:
-            # 16x fewer rays in uniform interiors, exact stride-1 at every occlusion/polygon edge.
+            # Coarse-to-fine 2x2 -> 1x1 adaptive raycasting:
+            # avoids skipping narrow oblique doorway strips while keeping exact stride-1 edges.
             valid_idx = np.nonzero(valid)[0]
             if len(valid_idx) == 0:
                 return 0
@@ -446,7 +490,7 @@ def rasterize_polygon_with_occlusion(
             x_min = int(xs[valid_idx].min())
             x_max = int(xs[valid_idx].max())
 
-            coarse = 4
+            coarse = 2
             cy0 = (y_min // coarse) * coarse
             cx0 = (x_min // coarse) * coarse
             # Cache coarse corner results: -1 uncomputed, 0 blocked, 1 visible.

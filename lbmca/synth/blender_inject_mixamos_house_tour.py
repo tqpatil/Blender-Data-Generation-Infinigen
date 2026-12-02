@@ -336,8 +336,9 @@ def _chord_clear(
     if dist < 0.65 or dist > 8.5:
         return False
     d_end = _dist_to_polyline(tx, ty, traj)
-    # Stay near corridor but allow deeper into open room interiors.
-    if d_end < min_d * 0.35 or d_end > max_d + 3.2:
+    cam_clear = max(1.05, float(radius) + 0.35)
+    # Stay off the camera corridor at endpoint and across the full chord.
+    if d_end < cam_clear or d_end > max_d + 3.2:
         return False
     if any(math.hypot(tx - px, ty - py) < 1.15 for px, py in used_xy):
         return False
@@ -353,6 +354,8 @@ def _chord_clear(
         u = k / steps
         ix = sx + (tx - sx) * u
         iy = sy + (ty - sy) * u
+        if _dist_to_polyline(ix, iy, traj) < cam_clear:
+            return False
         if floor_hit_ok(ix, iy, float(z_hit)) is None:
             return False
         for ox, oy in (
@@ -649,17 +652,23 @@ def _validate_final_actor(
     floor_hit_ok,
     min_wall_clearance_fn,
     obstacle_bvh,
+    traj=None,
 ):
     """Authoritative validation of final NLA + root motion on every output frame."""
     import bpy
+    import numpy as np
 
     from lbmca.synth.mixamo_actor import find_hips, mesh_world_pts
 
     scene = bpy.context.scene
+    cam_obj = scene.camera or next(
+        (o for o in bpy.data.objects if o.type == "CAMERA"), None
+    )
     prev_frame = int(scene.frame_current)
     min_mesh_z = float("inf")
     min_hips_z = float("inf")
     min_clearance = float("inf")
+    min_cam_mesh_dist = float("inf")
     move_frames = 0
     max_turn = 0.0
     prev_xy = None
@@ -745,6 +754,24 @@ def _validate_final_actor(
             if error is not None:
                 break
 
+            # Time-aligned camera-vs-actor collision check (mesh vertices + torso core).
+            if cam_obj is not None:
+                cpos = cam_obj.matrix_world.translation
+                cam_pt = np.array(
+                    [float(cpos.x), float(cpos.y), float(cpos.z)], dtype=np.float64
+                )
+                d_verts = np.linalg.norm(arr - cam_pt[None, :], axis=1)
+                frame_min_d = float(d_verts.min()) if len(d_verts) > 0 else float("inf")
+                min_cam_mesh_dist = min(min_cam_mesh_dist, frame_min_d)
+                cam_xy_d = math.hypot(cx - float(cpos.x), cy - float(cpos.y))
+                if frame_min_d < 0.60 or cam_xy_d < max(0.85, float(radius) + 0.25):
+                    error, error_frame = "camera_actor_collision", frame
+                    break
+            if frame == 0 and role == "emoter" and traj:
+                if _dist_to_polyline(cx, cy, traj) < max(0.85, float(radius) + 0.20):
+                    error, error_frame = "camera_actor_collision", frame
+                    break
+
             # Time-aligned separation from already accepted actors.
             for other in prior_actors:
                 oxy = other["xy"][min(frame, len(other["xy"]) - 1)]
@@ -772,6 +799,11 @@ def _validate_final_actor(
             "min_hips_z": min_hips_z if min_hips_z != float("inf") else None,
             "min_obstacle_clearance_m": (
                 min_clearance if min_clearance != float("inf") else None
+            ),
+            "min_cam_mesh_dist_m": (
+                round(min_cam_mesh_dist, 4)
+                if min_cam_mesh_dist != float("inf")
+                else None
             ),
             "moving_frame_ratio": moving_ratio,
             "max_turn_deg_per_frame": math.degrees(max_turn),
@@ -968,8 +1000,9 @@ def main():
         ):
             sx, sy = float(sample["x"]), float(sample["y"])
             yaw, d_path = nearest_traj_yaw(sx, sy, traj)
-            # Visibility ranking handles "near camera"; keep a wide distance band.
-            if d_path < 0.35 or d_path > max_d + 6.5:
+            # Keep every actor well outside the camera corridor so the camera
+            # can never fly through a stationary or walking body.
+            if d_path < max(1.05, min_d * 0.65) or d_path > max_d + 6.5:
                 interior_rej["dist"] += 1
                 continue
             z_hit = _floor_hit_ok(sx, sy, floor_est)
@@ -1437,6 +1470,7 @@ def main():
             floor_hit_ok=_floor_hit_ok,
             min_wall_clearance_fn=min_wall_clearance,
             obstacle_bvh=static_obstacle_bvh,
+            traj=traj,
         )
         if not validation.get("ok"):
             validation.pop("root_xy", None)
