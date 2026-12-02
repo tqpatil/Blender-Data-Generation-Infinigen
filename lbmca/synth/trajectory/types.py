@@ -23,7 +23,8 @@ class PlannerConfig:
     capsule_radius_m: float = 0.23
     capsule_half_height_m: float = 0.32
     static_clearance_m: float = 0.28
-    actor_clearance_m: float = 0.90
+    # Indoor tours with walking Mixamos: 0.90 blocked many new seeds (actor_clearance).
+    actor_clearance_m: float = 0.55
     floor_tolerance_m: float = 0.16
     min_headroom_m: float = 1.85
     height_samples_m: tuple[float, ...] = (0.90, 1.45, 1.85)
