@@ -1253,17 +1253,17 @@ def main():
                         rejects["yaw"] += 1
                 if yaw_ok is None:
                     continue
-                cand = {
+                emote_pick = {
                     "emote_path": Path(ep),
                     "emote_action": ea,
                     "yaw": yaw_ok,
                     "emote_loops": bool(loop_ok),
                 }
                 if loop_ok:
-                    best = cand
+                    best = emote_pick
                     break
                 if best is None:
-                    best = cand
+                    best = emote_pick
             if best is None:
                 print(
                     f"[inject] skip {fbx.stem} at ({sx:.2f},{sy:.2f}): "
