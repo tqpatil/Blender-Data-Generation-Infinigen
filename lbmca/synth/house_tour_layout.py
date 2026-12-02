@@ -339,3 +339,44 @@ def rank_candidates_by_visibility(
         )
     )
     return ranked
+
+
+def sample_room_interior_points(
+    rooms: Sequence[dict[str, Any]],
+    *,
+    rng: random.Random,
+    n_per_room: int = 28,
+    margin: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Uniform XY samples inside serialized room bounds (camera-independent)."""
+    out: list[dict[str, Any]] = []
+    for room in rooms:
+        rid = int(room["id"])
+        (x0, y0), (x1, y1) = room_bounds_xy(room)
+        cx, cy = room_center_xy(room)
+        width = max(0.0, (x1 - x0) - 2.0 * margin)
+        height = max(0.0, (y1 - y0) - 2.0 * margin)
+        for _ in range(max(0, int(n_per_room))):
+            if width <= 1e-3 or height <= 1e-3:
+                x, y = cx, cy
+            else:
+                x = float(x0 + margin + rng.random() * width)
+                y = float(y0 + margin + rng.random() * height)
+            out.append({"room_id": rid, "x": x, "y": y, "source": "room_interior"})
+    return out
+
+
+def nearest_traj_yaw(
+    x: float,
+    y: float,
+    traj: Sequence[Sequence[float]],
+) -> tuple[float, float]:
+    """Return (yaw, cam_dist) for the nearest trajectory sample."""
+    best_d = 1e18
+    best_yaw = 0.0
+    for sample in traj:
+        d = math.hypot(float(x) - float(sample[0]), float(y) - float(sample[1]))
+        if d < best_d:
+            best_d = d
+            best_yaw = float(sample[3]) if len(sample) > 3 else 0.0
+    return best_yaw, float(best_d)

@@ -892,8 +892,10 @@ def main():
     from lbmca.synth.house_tour_layout import (
         assign_room_id,
         load_layout_json,
+        nearest_traj_yaw,
         rank_candidates_by_visibility,
         sample_room_actor_quotas,
+        sample_room_interior_points,
     )
 
     layout_path = blend.parent / "doorways.json"
@@ -925,6 +927,29 @@ def main():
             -1: min(max(1, int(args.max_actors)), max(0, int(args.max_per_room)))
         }
     print(f"[inject] room_quotas={room_quotas}", flush=True)
+
+    # Orbit paths often hug walls, so lateral path offsets alone can yield zero
+    # open spots. Supplement with room-interior samples, then keep those that are
+    # clearance-safe and near enough to the camera for visibility ranking.
+    if rooms:
+        for sample in sample_room_interior_points(rooms, rng=rng, n_per_room=36):
+            sx, sy = float(sample["x"]), float(sample["y"])
+            yaw, d_path = nearest_traj_yaw(sx, sy, traj)
+            if d_path < min_d * 0.55 or d_path > max_d + 4.5:
+                continue
+            z_hit = _floor_hit_ok(sx, sy, floor_est)
+            if z_hit is None or abs(float(z_hit) - floor_est) > 0.12:
+                continue
+            if not _clearance_ok(sx, sy, float(z_hit), radius=max(0.55, actor_radius * 0.85)):
+                continue
+            open_m = min_wall_clearance(sx, sy, float(z_hit))
+            if open_m < 0.42:
+                continue
+            face_yaw = float(yaw) + math.pi  # prefer facing the camera path
+            spot = (sx, sy, float(z_hit), face_yaw, 0.0, d_path, 0.0, 0)
+            scored.append((float(open_m), spot, float(z_hit), float(d_path)))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        print(f"[inject] open_spots_after_room_interior={len(scored)}", flush=True)
 
     candidates = []
     for open_m, spot, z_hit, d_path in scored:
