@@ -7,6 +7,7 @@ from lbmca.synth.house_tour_doorways import (
     project_doorway_quad,
     rasterize_polygon_with_occlusion,
     save_doorway_masks_tensor,
+    snap_doorway_normal,
 )
 
 
@@ -131,3 +132,74 @@ def test_save_doorway_masks_tensor_binary_thw(tmp_path: Path):
         loaded = np.load(out.with_suffix(".npy"))
         assert loaded.shape == (4, 16, 20)
         assert set(np.unique(loaded).tolist()).issubset({0, 1})
+
+
+def test_snap_doorway_normal_nested_and_l_shaped_rooms():
+    # Exact s840404 geometry where room-center deltas were rotated 90 deg from the shared wall:
+    # Room 0: [0..2, 3..5] center (1.0, 4.0)
+    # Room 4: [0..8.36, 0..9.0] center (4.18, 4.5)
+    # Doorway 0-4 sits on horizontal wall y=5.0 -> normal must be (0, +-1).
+    nx, ny = snap_doorway_normal(
+        1.24,
+        5.0,
+        ((0.0, 3.0), (2.0, 5.0)),
+        ((0.0, 0.0), (8.36, 9.0)),
+        (1.0, 4.0),
+        (4.18, 4.5),
+    )
+    assert abs(nx) == 0.0 and abs(ny) == 1.0
+
+    # Room 3: [3.5..5.5, 5..7] center (4.5, 6.0)
+    # Doorway 3-4 sits on vertical wall x=3.5 -> normal must be (+-1, 0).
+    nx2, ny2 = snap_doorway_normal(
+        3.5,
+        5.76,
+        ((3.5, 5.0), (5.5, 7.0)),
+        ((0.0, 0.0), (8.36, 9.0)),
+        (4.5, 6.0),
+        (4.18, 4.5),
+    )
+    assert abs(nx2) == 1.0 and abs(ny2) == 0.0
+
+
+def test_chord_clear_rejects_crossing_camera_path():
+    from lbmca.synth.blender_inject_mixamos_house_tour import _chord_clear
+
+    # Camera trajectory runs along x=0 from y=-5 to y=5.
+    traj = [(0.0, -5.0, 1.5), (0.0, 5.0, 1.5)]
+    always_ok = lambda *a, **kw: True
+    floor_ok = lambda *a, **kw: 0.0
+
+    # Chord from (-2, 0) to (+2, 0) has endpoints 2m from traj, but crosses x=0!
+    assert not _chord_clear(
+        -2.0,
+        0.0,
+        2.0,
+        0.0,
+        0.0,
+        traj=traj,
+        min_d=1.6,
+        max_d=2.8,
+        used_xy=[],
+        clearance_ok=always_ok,
+        segment_clear=always_ok,
+        floor_hit_ok=floor_ok,
+        radius=0.75,
+    )
+
+    # Chord parallel to traj at x=2.0 stays 2.0m away everywhere -> allowed.
+    assert _chord_clear(
+        2.0,
+        -1.5,
+        2.0,
+        1.5,
+        0.0,
+        traj=traj,
+        min_d=1.6,
+        max_d=2.8,
+        used_xy=[],
+        clearance_ok=always_ok,
+        segment_clear=always_ok,
+        floor_hit_ok=floor_ok,
+        radius=0.75,
+    )

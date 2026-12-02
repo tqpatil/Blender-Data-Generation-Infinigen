@@ -33,21 +33,41 @@ def _parse(argv=None):
     ap.add_argument("--out-tensor", required=True)
     ap.add_argument("--meta-out", default="")
     ap.add_argument("--stride", type=int, default=1)
-    ap.add_argument("--depth-eps", type=float, default=0.04)
+    ap.add_argument("--depth-eps", type=float, default=0.08)
+    ap.add_argument("--near-face-offset", type=float, default=0.10)
     ap.add_argument("--alpha", type=float, default=0.38)
     return ap.parse_args(argv)
 
 
-def _measure_portal_opening(scene, depsgraph, portal: dict) -> dict:
-    """Raycast along +-tangent and +-Z from doorway center to fit exact Inf2 opening."""
+def _measure_portal_opening(scene, depsgraph, portal: dict, rooms_by_id: dict[int, dict] | None = None) -> dict:
+    """Verify wall normal from room bounds + Blender geometry, then fit exact Inf2 opening."""
     from mathutils import Vector
+
+    from lbmca.synth.house_tour_doorways import snap_doorway_normal
 
     out = dict(portal)
     cx, cy, cz = [float(v) for v in portal["center"]]
     nx, ny, _nz = [float(v) for v in portal["normal"]]
     nlen = (nx * nx + ny * ny) ** 0.5 or 1.0
     nx, ny = nx / nlen, ny / nlen
-    tx, ty = -ny, nx
+
+    # First snap normal using room boundary edges if rooms metadata is available.
+    if rooms_by_id:
+        ra = rooms_by_id.get(int(portal.get("a", -1)))
+        rb = rooms_by_id.get(int(portal.get("b", -1)))
+        if ra is not None and rb is not None:
+            ab = ra.get("bounds_xy")
+            bb = rb.get("bounds_xy")
+            ac = ra.get("center") or [0.0, 0.0, 0.0]
+            bc = rb.get("center") or [0.0, 0.0, 0.0]
+            nx, ny = snap_doorway_normal(
+                cx,
+                cy,
+                ((ab[0][0], ab[0][1]), (ab[1][0], ab[1][1])) if ab else None,
+                ((bb[0][0], bb[0][1]), (bb[1][0], bb[1][1])) if bb else None,
+                (ac[0], ac[1]),
+                (bc[0], bc[1]),
+            )
 
     def _cast(origin_xyz, dir_xyz, max_d: float) -> float | None:
         hit, loc, _norm, _fidx, _obj, _mat = scene.ray_cast(
@@ -60,27 +80,75 @@ def _measure_portal_opening(scene, depsgraph, portal: dict) -> dict:
             return None
         return float((loc - Vector(origin_xyz)).length)
 
-    # Probe at mid-height (~1.0m above floor) for left/right jambs.
-    probe_z = max(0.6, min(1.4, cz))
-    origin = (cx, cy, probe_z)
-    d_pos = _cast(origin, (tx, ty, 0.0), 1.8)
-    d_neg = _cast(origin, (-tx, -ty, 0.0), 1.8)
-    if d_pos is not None and d_neg is not None and 0.55 <= (d_pos + d_neg) <= 2.4:
-        shift = 0.5 * (d_pos - d_neg)
-        cx = cx + shift * tx
-        cy = cy + shift * ty
-        out["width"] = float(d_pos + d_neg)
+    # Verify wall tangent vs wall normal directly against Blender geometry:
+    # the wall tangent has solid jambs on both sides within [0.30, 1.35]m,
+    # whereas the wall normal opens into the two rooms.
+    probe_z = max(0.8, min(1.3, cz))
+    xp = _cast((cx, cy, probe_z), (1.0, 0.0, 0.0), 1.8)
+    xn = _cast((cx, cy, probe_z), (-1.0, 0.0, 0.0), 1.8)
+    yp = _cast((cx, cy, probe_z), (0.0, 1.0, 0.0), 1.8)
+    yn = _cast((cx, cy, probe_z), (0.0, -1.0, 0.0), 1.8)
+    x_jamb = (
+        xp is not None
+        and xn is not None
+        and 0.25 <= xp <= 1.35
+        and 0.25 <= xn <= 1.35
+        and 0.55 <= (xp + xn) <= 2.4
+    )
+    y_jamb = (
+        yp is not None
+        and yn is not None
+        and 0.25 <= yp <= 1.35
+        and 0.25 <= yn <= 1.35
+        and 0.55 <= (yp + yn) <= 2.4
+    )
+    if x_jamb and not y_jamb:
+        # Jambs are along X -> wall tangent is X, so wall normal is Y.
+        nx, ny = 0.0, (1.0 if ny >= 0.0 else -1.0)
+    elif y_jamb and not x_jamb:
+        # Jambs are along Y -> wall tangent is Y, so wall normal is X.
+        nx, ny = (1.0 if nx >= 0.0 else -1.0), 0.0
 
-    # Probe floor (-Z) and lintel (+Z) from refined XY.
-    origin2 = (cx, cy, probe_z)
-    d_down = _cast(origin2, (0.0, 0.0, -1.0), 1.8)
-    d_up = _cast(origin2, (0.0, 0.0, 1.0), 2.2)
-    z_bot = (probe_z - d_down) if d_down is not None else 0.0
-    z_top = (probe_z + d_up) if d_up is not None else (z_bot + float(out.get("height") or 2.05))
+    out["normal"] = [float(nx), float(ny), 0.0]
+    tx, ty = -ny, nx
+
+    # Multi-height jamb probing (0.6m, 1.1m, 1.6m) to avoid handles/trim underestimating width.
+    pos_hits: list[float] = []
+    neg_hits: list[float] = []
+    for pz in (0.6, 1.1, 1.6):
+        dp = _cast((cx, cy, pz), (tx, ty, 0.0), 1.8)
+        dn = _cast((cx, cy, pz), (-tx, -ty, 0.0), 1.8)
+        if dp is not None and 0.20 <= dp <= 1.50:
+            pos_hits.append(dp)
+        if dn is not None and 0.20 <= dn <= 1.50:
+            neg_hits.append(dn)
+    if pos_hits and neg_hits:
+        d_pos = max(pos_hits)
+        d_neg = max(neg_hits)
+        if 0.55 <= (d_pos + d_neg) <= 2.4:
+            shift = 0.5 * (d_pos - d_neg)
+            cx = cx + shift * tx
+            cy = cy + shift * ty
+            out["width"] = float(min(2.5, max(0.65, d_pos + d_neg + 0.06)))
+
+    # Multi-offset floor (-Z) and lintel (+Z) probing from refined XY.
+    bot_vals: list[float] = []
+    top_vals: list[float] = []
+    for off in (-0.20, 0.0, 0.20):
+        ox = cx + off * tx
+        oy = cy + off * ty
+        d_down = _cast((ox, oy, 1.1), (0.0, 0.0, -1.0), 1.8)
+        d_up = _cast((ox, oy, 1.1), (0.0, 0.0, 1.0), 2.2)
+        if d_down is not None:
+            bot_vals.append(1.1 - d_down)
+        if d_up is not None:
+            top_vals.append(1.1 + d_up)
+    z_bot = min(bot_vals) if bot_vals else 0.0
+    z_top = max(top_vals) if top_vals else (z_bot + float(out.get("height") or 2.05))
     h_meas = z_top - z_bot
     if 1.6 <= h_meas <= 2.8:
         cz = 0.5 * (z_bot + z_top)
-        out["height"] = float(h_meas)
+        out["height"] = float(min(2.8, max(1.8, h_meas + 0.06)))
     out["center"] = [float(cx), float(cy), float(cz)]
     return out
 
@@ -125,6 +193,7 @@ def main(argv=None):
 
     data = json.loads(doorways_json.read_text())
     portals = list(data.get("doorways") or [])
+    rooms_by_id = {int(r["id"]): r for r in (data.get("rooms") or []) if "id" in r}
     frames = sorted(rgb_dir.glob("*.png"))
     if not frames:
         raise SystemExit(f"no RGB frames in {rgb_dir}")
@@ -151,7 +220,7 @@ def main(argv=None):
     scene.frame_set(1)
     bpy.context.view_layer.update()
     struct_deps = bpy.context.evaluated_depsgraph_get()
-    portals = [_measure_portal_opening(scene, struct_deps, p) for p in portals]
+    portals = [_measure_portal_opening(scene, struct_deps, p, rooms_by_id=rooms_by_id) for p in portals]
 
     for obj, prev_hide in hidden_actors:
         obj.hide_viewport = prev_hide
@@ -162,6 +231,7 @@ def main(argv=None):
     stacked = np.zeros((len(frames), h, w), dtype=np.uint8)
     overlay_rgb = (0, 220, 255)
     alpha = float(args.alpha)
+    near_face_offset = float(args.near_face_offset)
     n_nonempty = 0
 
     for idx, fp in enumerate(frames):
@@ -174,6 +244,7 @@ def main(argv=None):
         depsgraph = bpy.context.evaluated_depsgraph_get()
 
         c2w = np.asarray(cam.matrix_world, dtype=np.float64)
+        cam_pos = c2w[:3, 3]
         fx, fy, cx_i, cy_i = _blender_intrinsics(cam, w, h)
 
         def _ray_blocked(origin, direction, max_dist: float) -> bool:
@@ -187,8 +258,21 @@ def main(argv=None):
 
         mask01 = np.zeros((h, w), dtype=np.uint8)
         for p in portals:
+            # Shift evaluation plane to the camera-facing side of the wall so
+            # Inf2 wall thickness / doorframe casing never self-occludes oblique views.
+            p_eval = p
+            if near_face_offset > 0.0:
+                pc = np.asarray(p["center"], dtype=np.float64)
+                pn = np.asarray(p["normal"], dtype=np.float64)
+                pn_norm = float(np.linalg.norm(pn)) or 1.0
+                pn = pn / pn_norm
+                sign = 1.0 if float(np.dot(cam_pos - pc, pn)) >= 0.0 else -1.0
+                # Only shift if camera is farther than the offset from the plane.
+                if abs(float(np.dot(cam_pos - pc, pn))) > near_face_offset + 0.05:
+                    p_eval = dict(p)
+                    p_eval["center"] = (pc + (sign * near_face_offset) * pn).tolist()
             poly = project_doorway_quad(
-                p,
+                p_eval,
                 c2w=c2w,
                 fx=fx,
                 fy=fy,
@@ -198,13 +282,13 @@ def main(argv=None):
                 height=h,
                 blender_cam=True,
                 min_depth=0.25,
-                max_depth=10.0,
+                max_depth=25.0,
             )
             if poly is None:
                 continue
             rasterize_polygon_with_occlusion(
                 mask01,
-                p,
+                p_eval,
                 poly,
                 c2w=c2w,
                 fx=fx,
