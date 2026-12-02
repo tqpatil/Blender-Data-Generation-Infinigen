@@ -318,10 +318,17 @@ def main(argv=None):
             )
 
         stacked[idx] = mask01
+        if (idx + 1) % 30 == 0 or idx == 0 or idx + 1 == len(frames):
+            print(
+                f"[door-masks] raw {idx + 1}/{len(frames)} nonempty={int(mask01.any())}",
+                flush=True,
+            )
 
     # Temporal hysteresis after the raw pass (removes single-frame flicker).
+    print("[door-masks] applying temporal hysteresis", flush=True)
     stacked = apply_temporal_hysteresis(stacked)
     n_nonempty = int(np.count_nonzero(stacked.any(axis=(1, 2))))
+    print(f"[door-masks] writing {len(frames)} masks/overlays nonempty={n_nonempty}", flush=True)
 
     for idx, fp in enumerate(frames):
         mask01 = stacked[idx]
