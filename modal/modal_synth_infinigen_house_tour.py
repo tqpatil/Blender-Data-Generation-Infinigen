@@ -1349,13 +1349,14 @@ def run_house_tour_pilot(
                 )
                 continue
             if require_transitions:
+                _use_checkout()
+                from lbmca.synth.house_tour_actor_visibility import visible_translation
+
                 intents = set()
                 for actor in inj.get("actors") or []:
                     if actor.get("role") != "translating_emoter" or not actor.get("validation", {}).get("ok"):
                         continue
-                    visible = actor.get("visible_motion_frames_estimate", {})
-                    join = sum(visible.get(phase, 0) for phase in ("step_turn", "walk", "curve", "accelerate", "brake"))
-                    if visible.get("translating_emote", 0) >= 8 and join >= 8:
+                    if visible_translation(actor.get("visible_motion_frames_estimate", {})):
                         intents.add(actor.get("intent"))
                 if not {"return", "onward"} <= intents:
                     attempts[-1]["missing_transitions"] = sorted({"return", "onward"} - intents)

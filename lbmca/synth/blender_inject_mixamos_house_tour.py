@@ -1240,7 +1240,7 @@ def main():
         walker_track,
     )
     from lbmca.synth.blender_actor_transitions import bake_motion, sample_clip
-    from lbmca.synth.house_tour_actor_visibility import schedule_emote
+    from lbmca.synth.house_tour_actor_visibility import schedule_emote, visible_translation
 
     rng = random.Random(int(args.seed))
     min_d = float(args.min_cam_dist)
@@ -1663,7 +1663,10 @@ def main():
 
         # Try both explicit translating intents before treating an ordinary
         # stationary emote as a different role, never as translation success.
-        completed_intents = {a.get("intent") for a in placed}
+        completed_intents = {
+            a.get("intent") for a in placed
+            if visible_translation(a.get("visible_motion_frames_estimate", {}))
+        }
         missing_intents = [v for v in ("return", "onward") if v not in completed_intents]
         desired_intent = missing_intents[translating_attempts % len(missing_intents)] if missing_intents else None
         if args.enable_walks and moving_prefs and walk_prefs and desired_intent and open_m >= 0.50:
@@ -2056,7 +2059,10 @@ def main():
                 (o for o in bpy.data.objects if o.type == "CAMERA"), None
             )
             if cam_obj is not None and actor_root_xy:
-                vis_step = 4
+                # Count the actual scene frames of short translating phases.
+                # Four-frame strides can overcount across a phase boundary or
+                # miss a brief join entirely.
+                vis_step = 1 if intent is not None else 4
                 for fi in range(0, min(n_out, len(actor_root_xy)), vis_step):
                     bpy.context.scene.frame_set(fi + frame_start)
                     bpy.context.view_layer.update()

@@ -61,6 +61,24 @@ python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partiti
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
 ```
 
+For 10,000 scenes at 16 per partition, there are 625 partitions, indexed
+`0`–`624`. Start with partition `0` and verify its packages. Then submit
+bounded windows with `--partition-index START --submit-partitions N`;
+use the same flags with `--status` and `--download-only` to observe or retrieve
+each window. Resubmit an incomplete window with the same options and output
+directory; completed packages are reused. Start the next window only when the
+current window's resource use and yield are understood. For example, after
+the first partition passes:
+
+```bash
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
+  --partition-index 1 --submit-partitions 4
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
+  --partition-index 1 --submit-partitions 4 --status
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
+  --partition-index 1 --submit-partitions 4 --download-only
+```
+
 For a quick end-to-end smoke on an empty house:
 
 ```bash
@@ -160,3 +178,19 @@ Frames 39 and 148 covered 100% and 99.62% of the traced openings, respectively.
 Both covered 100% of the traced interior after excluding the five-pixel edge
 band and had zero measured spill past that band. The 720p holdout is distinct
 from the earlier 640×360 calibration reference.
+
+The interrupted empty-house pilot published its first recovered scene (seed
+819990) under its original identity on attempt 2. Both videos decoded to
+144 frames at 1280×720 and 24 fps and matched the mask and pose timeline.
+The package was 145.4 MB, including 132.7 MB of masks. Exact mask generation
+used 1,460 seconds summed across workers and 890.6 seconds of pack wall time.
+Mask finalization peaked at about 4.0 GiB RSS, including the Blender scene and
+pack dependencies. This pilot used larger mask chunks than the current 30-frame
+setting, and the timing varies with visible aperture area and scene geometry.
+
+A separate 296-frame controlled rig diagnostic verified a 175.4° stepped return
+at frames 164–209 and an onward step-turn at frames 164–176, with roughly
+4 mm p95 stance-foot drift in each. Both 720p streams decoded. This verifies
+motion and a flush doorway in a controlled scene, not placement yield or
+visibility in furnished houses. Use a representative actor-enabled pilot to
+measure yield and turn visibility before reserving resources for the full run.

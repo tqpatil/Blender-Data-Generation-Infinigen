@@ -8,6 +8,15 @@ import math
 import numpy as np
 
 
+VISIBLE_JOIN_PHASES = frozenset(("step_turn", "walk", "curve", "accelerate", "brake"))
+
+
+def visible_translation(counts):
+    """Require visibility of both the source emote and its locomotion join."""
+    return (counts.get("translating_emote", 0) >= 8
+            and sum(counts.get(phase, 0) for phase in VISIBLE_JOIN_PHASES) >= 8)
+
+
 def schedule_emote(track, trajectory, *, frame_start, fps, floor, line_of_sight, can_place):
     """Choose a delay using camera samples, with motion and settled time preserved.
 

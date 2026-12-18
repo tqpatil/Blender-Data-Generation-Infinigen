@@ -1,5 +1,5 @@
 from lbmca.synth.actor_transitions import RootFrame
-from lbmca.synth.house_tour_actor_visibility import schedule_emote
+from lbmca.synth.house_tour_actor_visibility import schedule_emote, visible_translation
 
 
 def _scene():
@@ -32,3 +32,9 @@ def test_occlusion_and_collisions_do_not_force_a_delayed_route():
     result, delay = schedule_emote(track, trajectory, frame_start=11, fps=24, floor=0,
                                    line_of_sight=lambda *_: True, can_place=lambda _: False)
     assert delay == 0 and result is None
+
+
+def test_visible_translating_intent_counts_emote_and_join_not_wait_or_settle():
+    assert visible_translation({"translating_emote": 8, "brake": 3, "step_turn": 5})
+    assert not visible_translation({"translating_emote": 8, "step_turn": 7, "settle": 30})
+    assert not visible_translation({"translating_emote": 7, "walk": 30, "pre_emote": 30})
