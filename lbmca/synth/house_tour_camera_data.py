@@ -128,6 +128,15 @@ class HouseTourReader:
                 or tuple(self.masks.shape) != (n, *self.trajectory["HW"][0])):
             raise ValueError("Doorway masks do not match the global camera dimensions or frame count")
 
+    def iter_rgb(self, *, overlay=False):
+        """Decode the complete original RGB timeline in presentation order."""
+        n = self.timeline["frame_count"]
+        yield from _iter_video(
+            self.directory / ("video_doors.mp4" if overlay else "video.mp4"),
+            start=0, stop=n, total=n, hw=tuple(self.trajectory["HW"][0]),
+            fps=self.timeline.get("playback_fps", self.timeline["fps"]),
+        )
+
     def read_phase(self, phase_id):
         phase = next((p for p in self.timeline["segments"] if p["phase_id"] == phase_id), None)
         if phase is None:

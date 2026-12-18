@@ -42,6 +42,8 @@ GEN_TIMEOUT_SEC = 60 * 40
 RENDER_GPU = "A10"
 RENDER_SHARDS = 8
 RENDER_TIMEOUT_SEC = 60 * 240
+MASK_CHUNK_FRAMES = 30
+MASK_WORKERS_PER_SCENE = 4
 PIPELINE_VERSION = "room-orbit-flush-v4"
 
 app = modal.App("lbmca-synth-infinigen-house-tour")
@@ -1037,10 +1039,12 @@ def render_house_tour_shard(
 )
 def render_flush_mask_chunk(cmd: list[str], start: int, stop: int, log_dir: str) -> None:
     volume.reload()
-    rc, log = _run(cmd + ["--start", str(start), "--stop", str(stop)], Path(log_dir) / f"{start:05d}.log")
+    env = {**os.environ, "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}
+    rc, log = _run(cmd + ["--start", str(start), "--stop", str(stop)], Path(log_dir) / f"{start:05d}.log", env=env)
     if rc:
         raise RuntimeError(f"Doorway chunk {start}:{stop} failed ({rc}): {log[-1500:]}")
     volume.commit()
+    print(log.rsplit("\nFACES ", 1)[-1].splitlines()[-1], flush=True)
 
 
 @app.function(
@@ -1104,16 +1108,19 @@ def pack_house_tour_video(
         "--blend", str(blend), "--layout", str(layout), "--rgb-shards", str(raw_rgb),
         "--out", str(stage), "--calibration-shards", str(raw_rgb),
         "--mode", "flush-opening", "--camera-profile", "infinigen-cycles", "--fps", str(fps),
+        "--chunk-size", str(MASK_CHUNK_FRAMES),
     ]
     # Cap per-scene mask fan-out separately from GPU shards. Completed chunks
     # remain resumable and are keyed to the exact camera/RGB provenance.
-    for wave in range(0, frames, 4 * 90):
-        jobs = [render_flush_mask_chunk.spawn(cmd, start, min(start + 90, frames), str(out / "mask_logs"))
-                for start in range(wave, min(wave + 4 * 90, frames), 90)]
+    wave_size = MASK_CHUNK_FRAMES * MASK_WORKERS_PER_SCENE
+    for wave in range(0, frames, wave_size):
+        jobs = [render_flush_mask_chunk.spawn(cmd, start, min(start + MASK_CHUNK_FRAMES, frames), str(out / "mask_logs"))
+                for start in range(wave, min(wave + wave_size, frames), MASK_CHUNK_FRAMES)]
         for job in jobs:
             job.get()
     volume.reload()
-    rc, log = _run(cmd + ["--action", "finalize"], out / "doorway_masks.log")
+    env = {**os.environ, "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}
+    rc, log = _run(cmd + ["--action", "finalize"], out / "doorway_masks.log", env=env)
     if rc:
         raise RuntimeError(f"Doorway finalization failed ({rc}): {log[-2000:]}")
     annotate = json.loads((stage / "doorway_mask_meta.json").read_text())
@@ -1323,13 +1330,17 @@ def run_house_tour_pilot(
                     asset_catalog=asset_catalog,
                     require_transitions=require_transitions,
                 )
+            attempts[-1]["inject_ok"] = bool(inject_meta.get("ok"))
             if not inject_meta.get("ok"):
+                attempts[-1]["inject_error"] = inject_meta.get("log_tail", "")[-1200:]
                 print(f"[pilot] seed={seed} inject failed — trying next", flush=True)
                 continue
             inj = inject_meta.get("inject") or {}
             quotas = inj.get("room_quotas") or {}
             n_placed = int(inj.get("n_placed") or 0)
             quota_sum = int(sum(int(v) for v in quotas.values())) if quotas else 0
+            attempts[-1]["actors_placed"] = n_placed
+            attempts[-1]["actors_requested"] = quota_sum
             # If rooms asked for actors but none survived validation, keep searching.
             if quota_sum > 0 and n_placed <= 0:
                 print(
@@ -1396,10 +1407,20 @@ def run_house_tour_pilot(
             )
             for a, b in ranges
         ]
-        shard_metas = [h.get() for h in handles]
+        shard_metas = []
+        for (start, stop), handle in zip(ranges, handles, strict=True):
+            try:
+                shard_metas.append(handle.get())
+            except Exception as exc:
+                shard_metas.append({"ok": False, "frame_start": start, "frame_end": stop, "error": str(exc)[:1000]})
         if not all(m.get("ok") for m in shard_metas):
             print(f"[pilot] seed={seed} shard render failed — trying next", flush=True)
             attempts[-1]["render_ok"] = False
+            attempts[-1]["failed_shards"] = [
+                {"start": m["frame_start"], "end": m["frame_end"], "error": m.get("error")
+                 or m.get("validation_error") or f"renderer exited with {m.get('rc')}"}
+                for m in shard_metas if not m.get("ok")
+            ]
             continue
 
         try:

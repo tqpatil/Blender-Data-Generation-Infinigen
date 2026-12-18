@@ -1,0 +1,15 @@
+{
+  "version": "s819204-native720-empty-rgb-holdout-v1",
+  "seed": 819204,
+  "room_count": 5,
+  "frame_count": 180,
+  "size": [1280, 720],
+  "tolerance_px": 5,
+  "min_core_coverage": 0.99,
+  "max_local_spill_rate": 0.01,
+  "description": "Near wall-face corners traced against clean 720p RGB before viewing the masks. Frame 39: right-hand opening; frame 148: oblique opening.",
+  "frames": {
+    "39": [[698.1, 260.4], [843.5, 241.3], [821.0, 537.8], [697.1, 486.9]],
+    "148": [[613.7, 226.2], [747.5, 264.6], [745.2, 564.0], [609.4, 639.3]]
+  }
+}

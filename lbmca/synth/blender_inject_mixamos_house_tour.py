@@ -1184,6 +1184,7 @@ def _validate_final_actor(
 
 def main():
     import bpy
+    import numpy as np
 
     args = _parse()
     blend = Path(args.blend)
@@ -1370,9 +1371,11 @@ def main():
         ):
             sx, sy = float(sample["x"]), float(sample["y"])
             yaw, d_path = nearest_traj_yaw(sx, sy, traj)
-            # Keep every actor well outside the camera corridor so the camera
-            # can never fly through a stationary or walking body.
-            if d_path < max(1.05, min_d * 0.65) or d_path > max_d + 6.5:
+            # Translating actors can use a spot that the camera visits at a
+            # different time. Their scheduled track and evaluated mesh each
+            # have a separate time-aligned camera collision check.
+            lower_dist = 0.35 if args.enable_walks else max(1.05, min_d * 0.65)
+            if d_path < lower_dist or d_path > max_d + 6.5:
                 interior_rej["dist"] += 1
                 continue
             z_hit = _floor_hit_ok(sx, sy, floor_est)
@@ -1424,11 +1427,24 @@ def main():
             }
         )
     ranked = rank_candidates_by_visibility(candidates, traj)
-    # Visibility first; keep a light open-space shuffle among near-ties later via order.
-    # Cap work so dense rooms with large quotas cannot thrash for hours / get preempted.
+    # Interleave rooms before applying the placement budget. Repeated samples
+    # beside one camera-facing wall should not consume all the tries for a
+    # scene whose other rooms have space for a planted turn.
     quota_sum = int(sum(int(v) for v in room_quotas.values()))
     cand_cap = max(24, min(len(ranked), max(8, quota_sum * 4)))
-    scored_ordered = ranked[:cand_cap]
+    per_room = {}
+    for candidate in ranked:
+        per_room.setdefault(candidate["room_id"], []).append(candidate)
+    for candidates_in_room in per_room.values():
+        candidates_in_room.sort(
+            key=lambda row: row["visibility_score"] + 0.8 * min(1.6, row["open_m"])
+            + 0.6 * min(1.05, row["d_path"]),
+            reverse=True,
+        )
+    scored_ordered = [
+        rows[index] for index in range(max(map(len, per_room.values()), default=0))
+        for rows in per_room.values() if index < len(rows)
+    ][:cand_cap]
     print(
         f"[inject] visibility-ranked candidates={len(scored_ordered)}/"
         f"{len(ranked)} (from open_spots={len(scored)} quota_sum={quota_sum})",
@@ -1494,7 +1510,7 @@ def main():
     fps = float(bpy.context.scene.render.fps / bpy.context.scene.render.fps_base)
     resample_tries = max(8, int(args.resample_tries))
 
-    timing_traj = None
+    timing_traj = camera_xy = None
     for cand in scored_ordered:
         if len(placed) >= max_actors:
             break
@@ -1620,15 +1636,18 @@ def main():
                        >= 0.56 + min(0.85, other["radius"] * 0.68)
                        for other in actor_trajectories)
 
-        def route_clear(index, x, y, *, check_actors=True):
-            if _dist_to_polyline(x, y, traj) < 1.03:
+        def route_clear(index, x, y, *, check_timing=True):
+            if check_timing and _dist_to_polyline(x, y, traj) < 1.03:
                 return False
             if _floor_hit_ok(x, y, floor_z) is None:
                 return False
-            for h in (0.25, 0.62, 1.05, 1.47):
-                if _bvh_distance(static_obstacle_bvh, (x, y, floor_z + h)) < 0.46:
+            # A broad spherical query near the ankles can hit floor-level
+            # trim or a rug under a perfectly usable step. Use a narrower
+            # lower probe; the evaluated mesh still has to clear every frame.
+            for h, radius in ((.25, .18), (.62, .34), (1.05, .37), (1.47, .34)):
+                if _bvh_distance(static_obstacle_bvh, (x, y, floor_z + h)) < radius:
                     return False
-            return not check_actors or actor_spacing_ok(index, x, y)
+            return not check_timing or actor_spacing_ok(index, x, y)
 
         def foot_clear(_index, x, y):
             return (_floor_hit_ok(x, y, floor_z) is not None and
@@ -1678,7 +1697,7 @@ def main():
                                 planned = translating_track(
                                     candidate_emote.root[:, :2], home=(sx, sy), yaw=y, destination=dest,
                                     intent=desired_intent, n_frames=n_out, fps=fps, speed=default_walk_speed,
-                                    clear=lambda i, x, y: route_clear(i, x, y, check_actors=False),
+                                    clear=lambda i, x, y: route_clear(i, x, y, check_timing=False),
                                     facing_offset=offset,
                                     native_headings=candidate_emote.heading,
                                 )
@@ -1689,12 +1708,22 @@ def main():
                                 timing_traj = _camera_trajectory(
                                     frame_start, frame_end, step=max(1, round(fps / 12)), thin_m=None,
                                 )
+                                camera_samples = np.asarray(timing_traj)
+                                camera_xy = np.column_stack([
+                                    np.interp(np.arange(frame_start, frame_end + 1), camera_samples[:, 4], camera_samples[:, i])
+                                    for i in (0, 1)
+                                ])
+
+                            def clear_at_scene_time(track):
+                                points = np.asarray([f.xy for f in track])
+                                return bool(
+                                    np.all(np.linalg.norm(points - camera_xy, axis=1) >= 1.02)
+                                    and all(actor_spacing_ok(i, *p) for i, p in enumerate(points))
+                                )
+
                             motion_track, motion_delay = schedule_emote(
                                 planned, timing_traj, frame_start=frame_start, fps=fps, floor=floor_z,
-                                line_of_sight=line_of_sight,
-                                can_place=lambda track: all(
-                                    actor_spacing_ok(i, *f.xy) for i, f in enumerate(track)
-                                ),
+                                line_of_sight=line_of_sight, can_place=clear_at_scene_time,
                             )
                             if motion_track is None:
                                 reject_motion(desired_intent, candidate_emote.id, "no_clear_motion_timing")
@@ -1711,7 +1740,7 @@ def main():
                 if motion_track is not None:
                     break
 
-        if want_walker and role is None:
+        if want_walker and role is None and d_path >= 1.03:
             for cand_loco in walk_prefs[:resample_tries]:
                 clip_facing_offset = facing_offset_for_loco_clip(display_name(cand_loco, "locomotion"))
                 try:
@@ -1792,6 +1821,9 @@ def main():
                 facing_offset = float(clip_facing_offset)
                 break
 
+        if role is None and d_path < .90:
+            _delete_actor(arm, meshes)
+            continue
         if role is None:
             best = None
             for ep in stationary_prefs[:resample_tries]:

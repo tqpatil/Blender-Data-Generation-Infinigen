@@ -61,8 +61,20 @@ python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partiti
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
 ```
 
-Start with `--count 1` in a distinct output directory for a real smoke run.
-Use `--no-mixamos` and omit the catalog/cache flags for an empty house.
+For a quick end-to-end smoke on an empty house:
+
+```bash
+python tools/generate_house_tour_dataset.py --out-dir runs/empty-smoke \
+  --count 1 --room-count 4 --frames 180 --samples 33 --shards 4 --no-mixamos
+```
+
+For an actor smoke, use `--count 1` with the prepared cache and a distinct
+output directory. Add `--require-transitions` if you want to reject scenes
+that do not show both a translating emote with a return and one that walks
+onward. Motion accepted into a scene still has to pass evaluated foot, pose,
+and collision tests; unqualified clips are recorded, not silently counted as
+translating motion.
+
 The same batch config and partition index resume previously submitted work;
 do not rerun `--plan` in a different directory without pinning the same base
 seed and options. A submission supervises a bounded number of partitions
@@ -112,7 +124,13 @@ python -m lbmca.synth.house_tour_camera_data runs/training-v1/scenes/scene_00000
 The slice reader requires NumPy, PyTorch, and `imageio-ffmpeg`. Add `--overlay`
 to extract the cyan-overlay frames. The extracted `camera_trajectory.npz`
 retains the original frame IDs. The source MP4s and source trajectory remain
-the way to consume the full, unsegmented tour.
+the way to consume the full, unsegmented tour (`HouseTourReader.iter_rgb()`
+streams that timeline in presentation order).
+
+Run `python tools/verify_house_tour_scene.py path/to/dataset --decode` to verify
+downloaded checksums, binary masks, and the two decoded timelines. On a
+matching seed and timeline, `--rgb-holdout path/to/traces.json` also applies
+the independent opening coverage/spill criteria.
 
 ## Capacity and failure recovery
 
@@ -131,3 +149,14 @@ chosen frame count and sample budget. GPU shards run concurrently, so sum GPU
 worker time for cost and use scene wall time and rejection/retry rate for
 throughput. A low-SPP smoke run establishes alignment and recovery, not
 production render quality or the cost of a 10,000-scene run.
+
+As a render-only reference, the 180-frame, 16-sample, five-room empty smoke
+used four A10 shards: 1,023 summed GPU worker seconds, with a slowest shard of
+261 seconds. This excludes setup, doorway-mask packing, and transfer time.
+
+The [native 720p holdout](../lbmca/synth/doorway_rgb_reference_s819204_native720.json)
+uses clean RGB from that smoke, independently tracing two near wall faces.
+Frames 39 and 148 covered 100% and 99.62% of the traced openings, respectively.
+Both covered 100% of the traced interior after excluding the five-pixel edge
+band and had zero measured spill past that band. The 720p holdout is distinct
+from the earlier 640×360 calibration reference.

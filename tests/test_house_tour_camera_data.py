@@ -64,6 +64,7 @@ def test_slices_reconstruct_frames_masks_poses_and_intrinsics(rendered_scene, tm
     middle = parts[1]
     assert middle.frame_slice == slice(3, 14)
     np.testing.assert_array_equal(middle.frame_id, np.arange(4, 15))
+    np.testing.assert_array_equal(np.stack(list(reader.iter_rgb())), rgb)
     np.testing.assert_array_equal(np.stack(list(middle.iter_rgb(overlay=True))), 255 - rgb[3:14])
     np.testing.assert_array_equal(np.concatenate([np.stack(list(p.iter_rgb())) for p in parts]), rgb)
     np.testing.assert_array_equal(np.concatenate([p.frame_id for p in parts]), np.arange(1, 18))
