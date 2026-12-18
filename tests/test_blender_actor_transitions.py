@@ -4,13 +4,14 @@
 """
 
 import importlib.util
+import math
 import os
 import unittest
 from pathlib import Path
 
 import numpy as np
 
-from lbmca.synth.actor_transitions import MotionRejected, translating_track, walker_track
+from lbmca.synth.actor_transitions import MotionRejected, rotate, translating_track, walker_track
 
 
 POOL = Path(os.environ.get(
@@ -144,3 +145,18 @@ class BlenderActorTransitionsTest(unittest.TestCase):
 
     def test_emote_continues_to_new_location(self):
         self._emote("onward")
+
+    def test_return_turn_keeps_contact_at_a_rotated_house_placement(self):
+        from lbmca.synth.blender_actor_transitions import sample_clip
+
+        emote = sample_clip(self.arm, EMOTE, self.scale, FPS, role="translating_emote")
+        home, yaw = (4.2, -2.7), math.radians(117)
+        relative_end = rotate(emote.root[-1, :2] - emote.root[0, :2], yaw)
+        track = translating_track(emote.root[:, :2], home=home, yaw=yaw, destination=home,
+                                  intent="return", n_frames=350, fps=FPS, speed=.72,
+                                  native_headings=emote.heading)
+        np.testing.assert_allclose(track[len(emote.root) - 1].xy, np.asarray(home) + relative_end)
+        np.testing.assert_allclose(track[-1].xy, home)
+        meta, _ = self._bake_and_scrub(track, name="fixture_rotated_return", emote=emote)
+        turn = next(p for p in meta["phases"] if p["phase"] == "step_turn")
+        self.assertGreater(abs(turn["turn_deg"]), 160)

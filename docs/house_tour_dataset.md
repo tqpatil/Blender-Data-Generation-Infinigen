@@ -171,16 +171,20 @@ worker time for cost and use scene wall time and rejection/retry rate for
 throughput. A low-SPP smoke run establishes alignment and recovery, not
 production render quality or the cost of a 10,000-scene run.
 
-As a render-only reference, the 180-frame, 16-sample, five-room empty smoke
-used four A10 shards: 1,023 summed GPU worker seconds, with a slowest shard of
-261 seconds. This excludes setup, doorway-mask packing, and transfer time.
+The 180-frame, 16-sample, five-room smoke without actors used four A10 shards:
+1,023 summed GPU worker seconds, with a slowest shard of 261 seconds. The
+173.1 MB package used 2,141 summed CPU mask-worker seconds and 1,018 seconds of
+pack wall time, excluding build, rendering, and download. The busiest
+30-frame chunk took 761 seconds, versus 171 seconds for the lightest.
 
 The [native 720p holdout](../lbmca/synth/doorway_rgb_reference_s819204_native720.json)
 uses clean RGB from that smoke, independently tracing two near wall faces.
 Frames 39 and 148 covered 100% and 99.62% of the traced openings, respectively.
 Both covered 100% of the traced interior after excluding the five-pixel edge
 band and had zero measured spill past that band. The 720p holdout is distinct
-from the earlier 640×360 calibration reference.
+from the earlier 640×360 calibration reference. The downloaded export also
+passed checksum, decode, and timeline alignment checks; all 106 frames with
+a measurable tint matched their binary masks.
 
 The interrupted empty-house pilot published its first recovered scene (seed
 819990) under its original identity on attempt 2. Both videos decoded to
