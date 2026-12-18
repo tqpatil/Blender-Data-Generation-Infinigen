@@ -207,6 +207,13 @@ setting, and the timing varies with visible aperture area and scene geometry.
 A separate 296-frame controlled rig diagnostic verified a 175.4° stepped return
 at frames 164–209 and an onward step-turn at frames 164–176, with roughly
 4 mm p95 stance-foot drift in each. Both 720p streams decoded. This verifies
-motion and a flush doorway in a controlled scene, not placement yield or
-visibility in furnished houses. Use a representative actor-enabled pilot to
-measure yield and turn visibility before reserving resources for the full run.
+motion and a flush doorway in a controlled scene, not placement yield.
+
+An 84-frame native excerpt from furnished seed 819204 showed the accepted
+onward motion alongside the flush doorway overlay. Source frames 327–349 are
+the translating emote, 350–358 the brake, 359–371 the 37.9° stepped turn, and
+372 onward the acceleration into walking. The evaluated stance-foot p95
+drift was 3.1 mm. Both clean and overlay videos decoded; every overlay frame
+was calibrated against its RGB frame. This excerpt is not a full package.
+Use a representative actor-enabled pilot to measure yield and verify that
+both intents are visible before reserving resources for the full run.
