@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "version": "house-tour-pilot-v1",
+  "description": "Pinned upstream product IDs and exact BYO bootstrap files. Translating and transition entries are pilot candidates; the actor solver must qualify each evaluated use before placement.",
+  "sources": [
+    "https://huggingface.co/datasets/Linzhan/Mixamo-Animations-Characters/blob/main/characters.csv",
+    "https://huggingface.co/datasets/Linzhan/Mixamo-Animations-Characters/blob/main/metadata.csv",
+    "Existing local Mixamo download index and manually supplied exports; no asset bytes are distributed."
+  ],
+  "required_roles": ["skin", "locomotion", "stationary_emote", "translating_emote", "transition"],
+  "assets": [
+    {
+      "id": "ffaec2ce-dac0-4a60-ae6c-48caf05fd368", "upstream_id": "ffaec2ce-dac0-4a60-ae6c-48caf05fd368", "name": "Aj", "role": "skin", "rig": "mixamorig-humanoid-v1",
+      "export": {"format": "fbx7_2019", "mesh": "t-pose"},
+      "local_path": "Aj.fbx", "local_sha256": "b538e8c596cc38b66fb8ac7a7d118246302e9e98cbe1485c1b1b61b00f2fd49c"
+    },
+    {
+      "id": "d13cd86b-a90f-4c8a-81c9-18fc490b40ba", "upstream_id": "d13cd86b-a90f-4c8a-81c9-18fc490b40ba", "name": "James", "role": "skin", "rig": "mixamorig-humanoid-v1",
+      "export": {"format": "fbx7_2019", "mesh": "t-pose"},
+      "local_path": "James.fbx", "local_sha256": "c0c0f52cd566ca8222174fc4c08f7ea109d5c665849307c806cb7ca95835ff48"
+    },
+    {
+      "id": "7f3f4e32-2b70-4c69-9a3d-0bdac6188241", "upstream_id": "7f3f4e32-2b70-4c69-9a3d-0bdac6188241", "name": "Michelle", "role": "skin", "rig": "mixamorig-humanoid-v1",
+      "export": {"format": "fbx7_2019", "mesh": "t-pose"},
+      "local_path": "Michelle.fbx", "local_sha256": "624145ee127403aceb48c2aa3a0f52674ce728e26cf1edd8cb99471748920124"
+    },
+    {
+      "id": "037852b5-74da-44aa-878b-eccda13e5139", "upstream_id": "037852b5-74da-44aa-878b-eccda13e5139", "name": "Remy", "role": "skin", "rig": "mixamorig-humanoid-v1",
+      "export": {"format": "fbx7_2019", "mesh": "t-pose"},
+      "local_path": "Remy.fbx", "local_sha256": "f0f3b5ceb998f36a80194ab50abf93260b86bc3ea8c85bb5f5b29b0ce4d8d0f7"
+    },
+    {
+      "id": "c9c671b2-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9c671b2-b96c-11e4-a802-0aaa78deedf9", "name": "Male Strut Walk", "role": "locomotion", "rig": "mixamorig-humanoid-v1",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": false},
+      "local_path": "loco_root/Male Strut Walk.fbx", "local_sha256": "52bf26262ec33e46ebc58f07fad2666e5196066cb8a5e5f8be2f5569d8beefc9"
+    },
+    {
+      "id": "946fd0d3-815b-4653-8be1-1a2e5b9cc688", "upstream_id": "946fd0d3-815b-4653-8be1-1a2e5b9cc688", "name": "Female Walk Forward - Knees High", "role": "locomotion", "rig": "mixamorig-humanoid-v1",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": false},
+      "local_path": "loco_root/Female Walk Forward - Knees High.fbx", "local_sha256": "593586616ad2cba02d6c030ce5982c4e00ae5272b2f86bd1b9c2d7d0c0d67bfe"
+    },
+    {
+      "id": "c9c9f63d-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9c9f63d-b96c-11e4-a802-0aaa78deedf9", "name": "Female Standing Talking On Phone", "role": "stationary_emote", "rig": "mixamorig-humanoid-v1",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": true},
+      "local_path": "emotes/Female Standing Talking On Phone.fbx", "local_sha256": "59e5da713d0dc160259e89fcd4edde7c6db6c552b9cb4f7b2e0d9752e0a98236"
+    },
+    {
+      "id": "c9cb0ab6-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9cb0ab6-b96c-11e4-a802-0aaa78deedf9", "name": "Formal Military Salute", "role": "stationary_emote", "rig": "mixamorig-humanoid-v1",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": true},
+      "local_path": "emotes/Formal Military Salute.fbx", "local_sha256": "36a8172826506084389c20fb209328e829e11dec4f9856dc6448ba808f59057f"
+    },
+    {
+      "id": "14edbafc-0099-4c35-9f66-25e095c7fcd6", "upstream_id": "14edbafc-0099-4c35-9f66-25e095c7fcd6", "name": "Female Idle To Twist Right Idle", "role": "stationary_emote", "rig": "mixamorig-humanoid-v1",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": true},
+      "local_path": "emotes/Female Idle To Twist Right Idle.fbx", "local_sha256": "44df32860a54d9c393664347dc91ee1d43896d54ec844346c08c7e5d9dc15b92"
+    },
+    {
+      "id": "c9ca099c-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9ca099c-b96c-11e4-a802-0aaa78deedf9", "name": "Male Walking And Opening A Door Inwards", "role": "translating_emote", "rig": "mixamorig-humanoid-v1",
+      "qualification": "Pilot candidate: requires evaluated root travel, foot contacts and clearance checks.",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": false},
+      "local_path": "loco_root/Male Walking And Opening A Door Inwards.fbx", "local_sha256": "816bb606c9dfc22be4398fb3db47d47355420201e0d75788507f0cf62766d553"
+    },
+    {
+      "id": "c9c83790-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9c83790-b96c-11e4-a802-0aaa78deedf9", "name": "Turn To Silly Run Away", "role": "translating_emote", "rig": "mixamorig-humanoid-v1",
+      "qualification": "Pilot candidate: requires evaluated root travel, foot contacts and clearance checks.",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": false},
+      "local_path": "loco_root/Turn To Silly Run Away.fbx", "local_sha256": "24fc5d1974b4d4c2ae022da3cf62ecf857b87ff0c4043bdbc11aa2bc7f726fd3"
+    },
+    {
+      "id": "c9ceef5f-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9ceef5f-b96c-11e4-a802-0aaa78deedf9", "name": "Turning 90 Degrees Left", "role": "transition", "rig": "mixamorig-humanoid-v1",
+      "qualification": "Pilot candidate: requires evaluated stance and turn-angle checks.",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": true},
+      "local_path": "emotes/Turning 90 Degrees Left.fbx", "local_sha256": "512ff54f884abdae0436b0e4315e869016d47481a97e973e15df4301d41d7544"
+    },
+    {
+      "id": "c9c817ba-b96c-11e4-a802-0aaa78deedf9", "upstream_id": "c9c817ba-b96c-11e4-a802-0aaa78deedf9", "name": "Change Direction 180 Degrees While Running", "role": "transition", "rig": "mixamorig-humanoid-v1",
+      "qualification": "Pilot candidate: requires evaluated stance and turn-angle checks.",
+      "export": {"character_id": "4f5d21e1-4ccc-41f1-b35b-fb2547bd8493", "format": "fbx7_2019", "fps": 30, "reducekf": 0, "skin": false, "in_place": false},
+      "local_path": "loco_root/Change Direction 180 Degrees While Running.fbx", "local_sha256": "3dc9b0824a65a3ece633eb41ebfc5fe582e60be78e8c9dc595115b5ac1398579"
+    }
+  ]
+}

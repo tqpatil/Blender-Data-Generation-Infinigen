@@ -1,0 +1,16 @@
+{
+  "version": "s819204-wall-mesh-v1",
+  "source": "s819204_r5_f720/scene_mixamo.blend: opposite mesh_from_corners wall surfaces and matching room_floor sill. Coordinates are signed X or Y depth from the identified wall, horizontal offsets on the other world axis, then world Z.",
+  "tune": [1, 25, 68, 87, 100, 145, 190, 204, 270, 382, 416, 442, 522, 551, 583, 618, 635, 697],
+  "holdout": [42, 79, 119, 196, 218, 350, 431, 452, 555, 607, 625, 659],
+  "portals": [
+    {"id": "0-3", "axis": 1, "center": [5.676896068, 3.0], "mesh": ["mesh_from_corners", "mesh_from_corners.001"],
+      "faces": [[-0.030157, -0.552741, 0.552739, -0.005, 2.166750], [0.030157, -0.552739, 0.552741, -0.005, 2.166750]]},
+    {"id": "2-3", "axis": 1, "center": [5.170180711, 7.0], "mesh": ["mesh_from_corners.005", "mesh_from_corners.004"],
+      "faces": [[-0.030157, -0.546027, 0.546023, -0.005, 2.139340], [0.030157, -0.546024, 0.546026, -0.005, 2.139340]]},
+    {"id": "3-4", "axis": 0, "center": [4.5, 5.713385944], "mesh": ["mesh_from_corners.007", "mesh_from_corners.006"],
+      "faces": [[-0.030157, -0.535043, 0.535037, -0.005, 2.120430], [0.030157, -0.535043, 0.535038, -0.005, 2.120430]]},
+    {"id": "1-4", "axis": 1, "center": [1.574642177, 3.0], "mesh": ["mesh_from_corners.002", "mesh_from_corners.003"],
+      "faces": [[-0.030157, -0.564769, 0.564771, -0.005, 2.181970], [0.030157, -0.564775, 0.564775, -0.005, 2.181970]]}
+  ]
+}
