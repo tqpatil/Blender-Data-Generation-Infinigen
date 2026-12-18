@@ -146,8 +146,11 @@ the way to consume the full, unsegmented tour (`HouseTourReader.iter_rgb()`
 streams that timeline in presentation order).
 
 Run `python tools/verify_house_tour_scene.py path/to/dataset --decode` to verify
-downloaded checksums, binary masks, and the two decoded timelines. On a
-matching seed and timeline, `--rgb-holdout path/to/traces.json` also applies
+downloaded checksums, binary masks, and the two decoded timelines. The decode
+check compares each overlay to the tint predicted by its corresponding mask,
+allowing for codec noise and skipping apertures too small or too close to the
+tint color to measure reliably. On a matching seed and timeline,
+`--rgb-holdout path/to/traces.json` also applies
 the independent opening coverage/spill criteria.
 
 ## Capacity and failure recovery

@@ -14,6 +14,22 @@ from lbmca.synth.house_tour_batch import validate_scene_package
 from lbmca.synth.house_tour_camera_data import HouseTourReader
 
 
+def overlay_residual(rgb, doors, mask):
+    """Compare decoded overlay to the tint predicted by this frame's binary mask."""
+    base, actual = rgb[::4, ::4], doors[::4, ::4]
+    binary = mask[::4, ::4].astype(bool)
+    tinted = base * .62 + np.array([0, 220, 255]) * .38
+    expected = np.where(binary[..., None], tinted, base)
+    error = np.abs(actual - expected).mean(axis=-1)
+    tint_signal = np.abs(tinted - base).mean(axis=-1)
+    strong = binary & (tint_signal >= 24)
+    # Tiny or nearly cyan apertures may be indistinguishable after compression.
+    # Where the signal is clear, at most half the predicted tint may be missing.
+    ratio = (float(error[strong].sum() / tint_signal[strong].sum())
+             if np.count_nonzero(strong) >= 128 else None)
+    return error, binary, ratio
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
@@ -57,24 +73,27 @@ def main(argv=None):
             report["rgb_holdouts"].append({"frame": frame, **score})
 
     if args.decode:
-        # A codec changes predicted RGB slightly, especially at the boundary.
-        # Report residuals; the independently traced aperture is the shape gate.
         sums = np.zeros(2)
         counts = np.zeros(2, dtype=np.int64)
-        for rgb, overlay, mask in zip(reader.iter_rgb(), reader.iter_rgb(overlay=True), masks, strict=True):
-            base, actual = rgb[::4, ::4], overlay[::4, ::4]
-            binary = mask[::4, ::4].astype(bool)
-            expected = np.where(binary[..., None], base * .62 + np.array([0, 220, 255]) * .38, base)
-            error = np.abs(actual - expected).mean(axis=-1)
+        ratios = {}
+        for frame, (rgb, overlay, mask) in enumerate(
+            zip(reader.iter_rgb(), reader.iter_rgb(overlay=True), masks, strict=True), 1
+        ):
+            error, binary, ratio = overlay_residual(rgb, overlay, mask)
             for i, selector in enumerate((binary, ~binary)):
                 sums[i] += error[selector].sum()
                 counts[i] += selector.sum()
+            if ratio is not None:
+                ratios[frame] = ratio
         report["overlay_rgb_mae"] = {
             label: float(sums[i] / counts[i]) if counts[i] else None
             for i, label in enumerate(("inside_mask", "outside_mask"))
         }
+        report["overlay_frames_checked"] = len(ratios)
+        report["overlay_misaligned_frames"] = [f for f, ratio in ratios.items() if ratio > .5]
 
-    report["ok"] = all(trace["passed"] for trace in report.get("rgb_holdouts", ()))
+    report["ok"] = (all(trace["passed"] for trace in report.get("rgb_holdouts", ()))
+                    and not report.get("overlay_misaligned_frames"))
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
