@@ -21,6 +21,7 @@ from lbmca.synth.house_tour_batch import (
     partition_report,
     partition_report_path,
     read_partition_report,
+    resumable_pilot_call,
     scene_expectation,
     validate_scene_package,
 )
@@ -61,6 +62,14 @@ def test_partitions_and_retry_seeds_cover_ten_thousand_without_collisions():
     assert item_identity(batch, 199) == identities[199]
     with pytest.raises(ValueError):
         partition_bounds(batch, partition_count(batch))
+
+
+def test_legacy_local_timeout_resumes_the_original_detached_worker():
+    assert resumable_pilot_call({"status": "running", "pilot_call_id": "fc-current"}) == "fc-current"
+    stale = {"status": "failed", "error": "TimeoutError: ", "last_pilot_call_id": "fc-detached"}
+    assert resumable_pilot_call(stale) == "fc-detached"
+    assert resumable_pilot_call({**stale, "error": "RuntimeError: missing render output"}) is None
+    assert resumable_pilot_call({**stale, "status": "succeeded"}) is None
 
 
 @pytest.mark.parametrize("change", [{"fps": 30}, {"room_count": 6}, {"samples": 32},

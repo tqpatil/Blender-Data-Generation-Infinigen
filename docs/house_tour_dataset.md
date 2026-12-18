@@ -195,14 +195,17 @@ from the earlier 640×360 calibration reference. The downloaded export also
 passed checksum, decode, and timeline alignment checks; all 106 frames with
 a measurable tint matched their binary masks.
 
-The interrupted empty-house pilot published its first recovered scene (seed
-819990) under its original identity on attempt 2. Both videos decoded to
-144 frames at 1280×720 and 24 fps and matched the mask and pose timeline.
-The package was 145.4 MB, including 132.7 MB of masks. Exact mask generation
-used 1,460 seconds summed across workers and 890.6 seconds of pack wall time.
-Mask finalization peaked at about 4.0 GiB RSS, including the Blender scene and
-pack dependencies. This pilot used larger mask chunks than the current 30-frame
-setting, and the timing varies with visible aperture area and scene geometry.
+The interrupted no-actor pilot recovered both scenes (seeds 819990 and
+246743162) under their original IDs, on attempts 2 and 1 respectively. The
+second worker finished after a legacy controller timed out; resubmission
+reconciled its published package without launching another render. Both
+packages decoded to 144 frames at 1280×720 and 24 fps and matched their masks
+and pose timelines. Together they used 293.6 MB, with 890.6 and 601.6 seconds
+of pack wall time, respectively. The first scene used 1,460 summed CPU
+mask-worker seconds, and finalization peaked at about 4.0 GiB RSS, including
+the Blender scene and pack dependencies. This pilot used larger mask chunks
+than the current 30-frame setting; timing varies with visible aperture area
+and scene geometry.
 
 A separate 296-frame controlled rig diagnostic verified a 175.4° stepped return
 at frames 164–209 and an onward step-turn at frames 164–176, with roughly

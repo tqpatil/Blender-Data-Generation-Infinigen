@@ -1540,7 +1540,8 @@ def run_house_tour_batch(
     _use_checkout()
     from lbmca.synth.house_tour_batch import (
         atomic_json, batch_key, file_sha256, item_identity, make_batch, partition_bounds, partition_report,
-        partition_report_path, read_partition_report, scene_expectation, validate_scene_package,
+        partition_report_path, read_partition_report, resumable_pilot_call, scene_expectation,
+        validate_scene_package,
     )
 
     if not 1 <= partition_time_minutes <= 23 * 60 or not 1 <= scene_attempts <= 4:
@@ -1667,7 +1668,7 @@ def run_house_tour_batch(
 
         # A previous partition may have timed out or been interrupted while the
         # detached pilot was active. Watch that call before launching a replacement.
-        pilot_call_id = prior.get("pilot_call_id") if prior.get("status") == "running" else None
+        pilot_call_id = resumable_pilot_call(prior)
         for attempt in range(scene_attempts):
             if deadline - time.monotonic() < 5:
                 return finished("time_budget")

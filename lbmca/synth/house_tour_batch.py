@@ -187,6 +187,16 @@ def partition_report_path(batch: dict, partition: int) -> PurePosixPath:
     return PurePosixPath("batches", batch_key(batch), "partitions", f"p{partition:05d}.json")
 
 
+def resumable_pilot_call(row: dict) -> str | None:
+    if row.get("status") == "running":
+        return row.get("pilot_call_id")
+    if row.get("status") == "failed" and str(row.get("error", "")).strip() == "TimeoutError:":
+        # Older controllers treated an SDK local wait timeout as a terminal
+        # child failure, even though its detached renderer was still alive.
+        return row.get("last_pilot_call_id")
+    return None
+
+
 def partition_report(batch: dict, partition: int, rows: dict[str, dict], *, stop_reason: str) -> dict:
     indices = partition_bounds(batch, partition)
     counts = dict(succeeded=0, failed=0, running=0, pending=len(indices) - len(rows))
