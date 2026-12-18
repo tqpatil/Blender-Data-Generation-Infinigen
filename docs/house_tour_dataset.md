@@ -36,6 +36,11 @@ selection and its checksums are reused. The shared cache validates downloaded
 FBXs, locks concurrent requests for the same asset, and keys exports by upstream
 product, rig, export settings, and file checksum. Render workers only read it.
 
+A dry selection pass using an expanded catalog produced 128 distinct casts
+across 128 scene IDs (52 distinct skins and 99 stationary emotes sampled).
+Individual pairings recurred, and retries reproduced the same selection.
+These are sampled candidates, not a count of actors that passed placement.
+
 ## Submit and resume
 
 Set `ASSETS` to the catalog/cache path inside the render container. First pin
@@ -89,9 +94,13 @@ python tools/generate_house_tour_dataset.py --out-dir runs/empty-smoke \
 For an actor smoke, use `--count 1` with the prepared cache and a distinct
 output directory. Add `--require-transitions` if you want to reject scenes
 that do not show both a translating emote with a return and one that walks
-onward. Motion accepted into a scene still has to pass evaluated foot, pose,
-and collision tests; unqualified clips are recorded, not silently counted as
-translating motion.
+onward. This mode searches for visible joins and requires at least eight
+camera-visible frames of the emote and eight of its join for each intent
+in the placement validation. Review the rendered actor in the final video:
+the placement visibility estimate is based on the camera frustum and static
+occlusion, not a guarantee of render-time visibility. Motion accepted into a
+scene still has to pass evaluated foot, pose, and collision tests; unqualified
+clips are recorded, not silently counted as translating motion.
 
 The same batch config and partition index resume previously submitted work;
 do not rerun `--plan` in a different directory without pinning the same base

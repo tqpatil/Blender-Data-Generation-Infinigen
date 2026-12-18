@@ -17,7 +17,8 @@ def visible_translation(counts):
             and sum(counts.get(phase, 0) for phase in VISIBLE_JOIN_PHASES) >= 8)
 
 
-def schedule_emote(track, trajectory, *, frame_start, fps, floor, line_of_sight, can_place):
+def schedule_emote(track, trajectory, *, frame_start, fps, floor, line_of_sight, can_place,
+                   require_visible=False):
     """Choose a delay using camera samples, with motion and settled time preserved.
 
     Returns the full scene-time track and the number of frames preceding the
@@ -29,14 +30,16 @@ def schedule_emote(track, trajectory, *, frame_start, fps, floor, line_of_sight,
     latest = max(0, len(track) - int(moving[-1]) - 1 - math.ceil(.60 * fps))
     samples = np.asarray(trajectory, dtype=float)
     if samples.size == 0:
-        return (track, 0) if can_place(track) else (None, 0)
+        return (track, 0) if not require_visible and can_place(track) else (None, 0)
     frame_idx = samples[:, 4].astype(int) - frame_start
     camera = samples[:, :3]
     forwards = np.column_stack((np.cos(samples[:, 3]), np.sin(samples[:, 3])))
     xyz = np.asarray([[*f.xy, floor + 1.10] for f in track])
     is_native = np.asarray([f.native_index is not None for f in track])
     first_join = int(np.count_nonzero(is_native))
-    join_mask = np.arange(len(track)) < first_join + round(1.7 * fps)
+    join_mask = (np.arange(len(track)) < first_join + round(1.7 * fps)) & np.asarray(
+        [f.phase in VISIBLE_JOIN_PHASES for f in track]
+    )
     step = max(1, round(fps / 12))
     candidates = []
     for delay in range(0, latest + 1, step):
@@ -68,6 +71,11 @@ def schedule_emote(track, trajectory, *, frame_start, fps, floor, line_of_sight,
         idx = frame_idx[clear] - delay
         native = np.count_nonzero(is_native[idx])
         join = np.count_nonzero(join_mask[idx] & ~is_native[idx])
+        # This is only a permissive prefilter for the showcase. The evaluated
+        # camera and the final clip must still pass their stricter visibility
+        # and collision checks before publication.
+        if require_visible and min(native, join) * step < 4:
+            continue
         score = 4 * min(native, join) + 2 * join + len(idx)
         if best is not None and best[0] >= score:
             continue
@@ -76,4 +84,4 @@ def schedule_emote(track, trajectory, *, frame_start, fps, floor, line_of_sight,
             best = (score, padded, delay)
     if best is not None:
         return best[1:]
-    return (track, 0) if can_place(track) else (None, 0)
+    return (track, 0) if not require_visible and can_place(track) else (None, 0)

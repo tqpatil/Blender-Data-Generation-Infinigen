@@ -742,6 +742,8 @@ def inject_mixamos(
         cmd.append("--enable-walks")
     else:
         cmd.append("--no-enable-walks")
+    if require_transitions:
+        cmd.append("--require-visible-transitions")
     cmd += ["--asset-selection", str(selection_file)]
     t0 = time.time()
     print(

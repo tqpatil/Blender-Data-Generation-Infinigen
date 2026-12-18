@@ -26,6 +26,8 @@ def _parse(argv=None):
     ap.add_argument("--out-blend", required=True)
     ap.add_argument("--mixamo-dir", required=True)
     ap.add_argument("--asset-selection", type=Path, help="Resolved scene manifest; --mixamo-dir is its cache root")
+    ap.add_argument("--require-visible-transitions", action="store_true",
+                    help="Look for placements where the camera can see both the moving emote and its join")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--frames", type=int, nargs=2, default=(1, 240))
     ap.add_argument("--max-actors", type=int, default=36)
@@ -1727,6 +1729,7 @@ def main():
                             motion_track, motion_delay = schedule_emote(
                                 planned, timing_traj, frame_start=frame_start, fps=fps, floor=floor_z,
                                 line_of_sight=line_of_sight, can_place=clear_at_scene_time,
+                                require_visible=args.require_visible_transitions,
                             )
                             if motion_track is None:
                                 reject_motion(desired_intent, candidate_emote.id, "no_clear_motion_timing")
@@ -2091,6 +2094,12 @@ def main():
         except Exception as exc:
             print(f"[inject] warn time_vis_frames failed: {exc}", flush=True)
             time_vis_frames = 0
+
+        if intent and args.require_visible_transitions and not visible_translation(visible_motion):
+            reject_motion(intent, native_clip.id, "insufficient_visible_emote_and_join")
+            rejects["motion_visibility"] = rejects.get("motion_visibility", 0) + 1
+            _delete_actor(arm, meshes, root_obj)
+            continue
 
         used_xy.append((sx, sy))
         if resolved_cast is not None:

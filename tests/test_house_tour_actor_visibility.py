@@ -38,3 +38,16 @@ def test_visible_translating_intent_counts_emote_and_join_not_wait_or_settle():
     assert visible_translation({"translating_emote": 8, "brake": 3, "step_turn": 5})
     assert not visible_translation({"translating_emote": 8, "step_turn": 7, "settle": 30})
     assert not visible_translation({"translating_emote": 7, "walk": 30, "pre_emote": 30})
+
+
+def test_showcase_scheduler_rejects_occluded_joins_without_disabling_normal_placement():
+    track, trajectory = _scene()
+    common = dict(frame_start=11, fps=24, floor=0, can_place=lambda _: True)
+    fallback, fallback_delay = schedule_emote(track, trajectory, **common, line_of_sight=lambda *_: False)
+    assert fallback[fallback_delay:fallback_delay + 44] == track[:44]
+    assert schedule_emote(track, trajectory, **common, line_of_sight=lambda *_: False,
+                          require_visible=True) == (None, 0)
+    result, delay = schedule_emote(track, trajectory, **common, line_of_sight=lambda *_: True,
+                                   require_visible=True)
+    assert result is not None
+    assert 68 <= delay <= 72
