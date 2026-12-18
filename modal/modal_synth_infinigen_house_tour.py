@@ -1573,8 +1573,8 @@ def run_house_tour_batch(
             break
         try:
             modal.FunctionCall.from_id(previous).get(timeout=0)
-        except modal.exception.TimeoutError as exc:
-            if type(exc) is modal.exception.TimeoutError:
+        except (TimeoutError, modal.exception.TimeoutError) as exc:
+            if type(exc) in (TimeoutError, modal.exception.TimeoutError):
                 result = {"ok": False, "stop_reason": "partition_already_running", "owner_call_id": previous}
                 print(json.dumps(result), flush=True)
                 return result
@@ -1705,14 +1705,11 @@ def run_house_tour_batch(
                     save("processing", rows[key])
                 try:
                     result = call.get(timeout=max(0, deadline - time.monotonic() - 3))
-                except TimeoutError:
-                    # The client transport can also expire its local wait
-                    # with the built-in exception. Do not lose a live call ID.
-                    return finished("time_budget")
-                except modal.exception.TimeoutError as exc:
-                    if type(exc) is modal.exception.TimeoutError:
+                except (TimeoutError, modal.exception.TimeoutError) as exc:
+                    if type(exc) in (TimeoutError, modal.exception.TimeoutError):
                         # The pilot has its own hard timeout; retaining its ID
-                        # lets a follow-up controller reattach immediately.
+                        # lets a follow-up controller reattach immediately. SDK
+                        # releases can raise either local-wait timeout type.
                         return finished("time_budget")
                     error = f"{type(exc).__name__}: {exc}"[:1000]
                 except modal.exception.Error as exc:

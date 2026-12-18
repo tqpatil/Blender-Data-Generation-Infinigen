@@ -92,10 +92,10 @@ def make_batch(
         raise ValueError(f"partition size must be in [1, {MAX_PARTITION_SIZE}]")
     if (require_walker or require_transitions) and (not with_mixamos or min(max_actors, max_per_room) <= 0):
         raise ValueError("walker and transition requirements need enabled Mixamos and positive actor limits")
-    if min(room_count, frames, fps, samples, *resolution) < 1 or len(resolution) != 2:
-        raise ValueError("rooms, frames, fps, samples and resolution must be positive")
-    if any(v % 2 for v in resolution):
-        raise ValueError("resolution must be even for yuv420p")
+    if tuple(resolution) != (1280, 720):
+        raise ValueError("production house tours require native 1280×720")
+    if frames < 2 or min(room_count, fps, samples) < 1:
+        raise ValueError("at least two frames and positive room count, FPS, and sample count are required")
     if not 1 <= shards <= 8:
         raise ValueError("shards must be in [1, 8]")
     if min(max_actors, max_per_room, min_cam_dist, cam_speed_lo) < 0:

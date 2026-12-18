@@ -63,12 +63,19 @@ def test_partitions_and_retry_seeds_cover_ten_thousand_without_collisions():
         partition_bounds(batch, partition_count(batch))
 
 
-@pytest.mark.parametrize("change", [{"fps": 30}, {"resolution": (640, 360)}, {"samples": 32},
+@pytest.mark.parametrize("change", [{"fps": 30}, {"room_count": 6}, {"samples": 32},
                                       {"partition_size": 5}, {"name": "another"}])
 def test_configuration_changes_use_a_distinct_namespace(change):
     baseline, changed = _batch(), _batch(**change)
     assert batch_key(baseline) != batch_key(changed)
     assert item_identity(baseline, 0)["run_id"] != item_identity(changed, 0)["run_id"]
+
+
+def test_production_batch_rejects_non_native_resolution_and_single_frame_tours():
+    with pytest.raises(ValueError, match="1280×720"):
+        _batch(resolution=(640, 360))
+    with pytest.raises(ValueError, match="at least two frames"):
+        _batch(frames=1)
 
 
 def test_actor_requirements_and_catalog_pin_validation():
