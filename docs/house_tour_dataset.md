@@ -1,0 +1,133 @@
+# Calibrated house-tour dataset
+
+The production pipeline renders clean RGB and a flush-opening doorway overlay at **1280×720, 24 fps**. A pixel belongs to the overlay when its ray reaches the camera-facing doorway opening without a foreground obstruction. The far jamb does not shrink the opening. The masks use the camera calibration exported during the same Cycles run; saved-blend camera settings are not a substitute.
+
+## Setup
+
+- Install Python 3.11+, Modal, and FFmpeg/FFprobe. Authenticate Modal with `modal setup`. The Modal image installs the pinned Infinigen wheel and house-tour source revision declared in `modal/modal_synth_infinigen_house_tour.py`.
+- Use a dedicated Modal Volume for a new dataset. Export `HOUSE_TOUR_VOLUME` with the same value for submission, status, and download. Confirm GPU concurrency and persistent storage for your account before submitting multiple partitions.
+- Keep Mixamo credentials in the asset-prep process environment only; do not put them in the command line, repository, scene metadata, or render worker configuration. The pipeline can prepare missing FBXs after sampling; a warm cache does not require credentials.
+
+```bash
+modal volume create my-house-tours
+export HOUSE_TOUR_VOLUME=my-house-tours
+```
+
+## Pin and prepare Mixamo assets
+
+`lbmca/synth/mixamo_house_tour_catalog.json` is a small, pinned pilot catalog.
+For a larger dataset, discover more skin and stationary-emote candidates while
+retaining the curated locomotion and transition candidates. Keep the resulting
+catalog immutable after submission. Motion checks still reject incompatible
+rigs, ungrounded poses, and routes that cannot fit.
+
+```bash
+# MIXAMO_TOKEN, if necessary, must already be in this process's environment.
+python tools/pin_house_tour_catalog.py \
+  --version training-v1 --out /tmp/house-assets/catalog.json \
+  --skins 48 --emotes 96
+```
+
+An immutable scene ID and the catalog fingerprint determine the random skin,
+emote, and locomotion candidates. Different scenes sample independently;
+individual assets can recur across scenes. Actual selections, unused candidate
+slots, and rejections are recorded separately. On a retry, an existing
+selection and its checksums are reused. The shared cache validates downloaded
+FBXs, locks concurrent requests for the same asset, and keys exports by upstream
+product, rig, export settings, and file checksum. Render workers only read it.
+
+## Submit and resume
+
+Set `ASSETS` to the catalog/cache path inside the render container. First pin
+the batch configuration locally with `--plan`. For the full batch, warm the
+finite catalog once, then upload it once. `--local-dir` can bootstrap known,
+checksum-matching FBXs; add `--offline` to prohibit upstream requests.
+
+```bash
+export ASSETS=/mnt/temp-data-volume/LBMCA/mixamo_assets/training-v1
+CATALOG_SHA=$(shasum -a 256 /tmp/house-assets/catalog.json | cut -d' ' -f1)
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
+  --plan --count 10000 --start-seed 20261206 --partition-size 16 \
+  --frames 720 --samples 96 --shards 8 \
+  --asset-catalog "$ASSETS/catalog.json" --mixamo-pool "$ASSETS/cache" \
+  --catalog-sha256 "$CATALOG_SHA"
+python tools/prepare_house_tour_assets.py --catalog /tmp/house-assets/catalog.json \
+  --all-assets \
+  --cache-dir /tmp/house-assets/cache --local-dir models/mixamo/realistic
+modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/catalog.json LBMCA/mixamo_assets/training-v1/catalog.json
+modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/cache LBMCA/mixamo_assets/training-v1/
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --status
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
+```
+
+Start with `--count 1` in a distinct output directory for a real smoke run.
+Use `--no-mixamos` and omit the catalog/cache flags for an empty house.
+The same batch config and partition index resume previously submitted work;
+do not rerun `--plan` in a different directory without pinning the same base
+seed and options. A submission supervises a bounded number of partitions
+(`--submit-partitions`, at most eight). Each partition handles one scene at a
+time, using up to `--shards` A10 render workers plus a bounded wave of CPU
+mask workers. Stage failures and pending items remain visible in status.
+For a small pilot, use `--batch-config runs/training-v1/batch.json --partition-index 0`
+in place of `--all-assets` to prepare just the selected partition. Prepare
+additional partitions before submitting them. Do not repoint an existing
+batch to another catalog or overwrite an asset blob.
+
+## Package and camera phases
+
+Each scene is published as one `dataset/` directory, with `scene_manifest.json`
+written at publication. The manifest includes artifact sizes, SHA-256 checksums,
+and production configuration identity. Downloads verify the manifest before
+marking a scene complete.
+
+- `video.mp4`: clean RGB; `video_doors.mp4`: same timeline with a cyan overlay.
+- `doorway_masks.pt`: PyTorch `uint8 [N,720,1280]` with values 0 or 1.
+- `camera_trajectory.npz`: `frame_id[N]`, intrinsics `K[N,3,3]`, camera-to-world
+  `T[N,4,4]`, and `HW[N,2]`. `T` uses OpenCV camera axes (right, down, forward)
+  in the Blender world frame. Translation is in scene meters. `K` uses pixels.
+- `camera_segments.json`: ordered `orbit` and `transit` segments, room and visit IDs,
+  shared RRT anchors, transit doorway hops, and orbit fallbacks. Start and stop
+  are **1-based, half-open**. The frame at an exact exit anchor belongs to the
+  incoming orbit; the next frame is transit. `orbit_end_frame_inclusive` is
+  `stop_frame - 1`. Point-only visits are marked and have no orbit segment.
+- `asset_selection.json` and `inject_meta.json` for actor scenes: sampled asset
+  candidates, qualified/accepted actor motions, and clearance diagnostics.
+
+For any segment, `i = start_frame - 1` and `j = stop_frame - 1` apply unchanged to
+RGB frame indices, masks, and every per-frame pose array. Keep `frame_id[i:j]`
+when exporting a segment so it can be joined back to the full trajectory.
+Do not use MP4 keyframe seeks as exact segment boundaries: decode and select
+frames by index, or use the package reader.
+
+```bash
+# Get the available room visits, orbit ranges, and transit ranges.
+python -m json.tool runs/training-v1/scenes/scene_00000000/camera_segments.json
+
+# Extract exact decoded RGB, binary masks, intrinsics, and poses for one range.
+python -m lbmca.synth.house_tour_camera_data runs/training-v1/scenes/scene_00000000 \
+  --phase phase-001 --out /tmp/house-tour-phase-001
+```
+
+The slice reader requires NumPy, PyTorch, and `imageio-ffmpeg`. Add `--overlay`
+to extract the cyan-overlay frames. The extracted `camera_trajectory.npz`
+retains the original frame IDs. The source MP4s and source trajectory remain
+the way to consume the full, unsegmented tour.
+
+## Capacity and failure recovery
+
+The masks alone are about **6.64 TB** for 10,000 × 720 frames, or **13.27 TB**
+for 1,440 frames, before any storage-layer compression. Add both videos,
+sidecars, temporary render shards, Blender files, and mask checkpoints when
+budgeting storage. Final packages omit duplicate frame PNG trees. Production
+cleans scoped render shards and mask checkpoints after the package is committed;
+the acceptance pilot can retain them for diagnosis. For capacity beyond one
+volume, assign separate batch partitions and local output indexes to dedicated
+volumes, each with a read-only copy of the same prepared cache.
+
+Use the pilot’s GPU shard seconds, CPU mask-worker seconds,
+`doorway_mask_runtime.json`, and manifest bytes to estimate a real run at the
+chosen frame count and sample budget. GPU shards run concurrently, so sum GPU
+worker time for cost and use scene wall time and rejection/retry rate for
+throughput. A low-SPP smoke run establishes alignment and recovery, not
+production render quality or the cost of a 10,000-scene run.

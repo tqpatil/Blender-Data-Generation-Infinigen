@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""LBMCA wrapper around underfusion/mixamo-downloader (dual loco/emote).
+"""Prepare pinned per-scene Mixamo assets, or manage the legacy local library.
 
-Auth is a Mixamo Bearer token — never an Adobe password.
+``prepare`` works offline with validated cache hits or matching local bootstrap
+assets. If ``MIXAMO_TOKEN`` is already present in its environment, it may fetch
+missing upstream products. It never prompts for or stores credentials.
 
-Setup (one-time):
-  1. Log into https://www.mixamo.com in a browser
-  2. DevTools → Console → localStorage.access_token
-  3. Open any animation; copy character_id from a Network request to /api/v1/products/...
-  4. Write configs/mixamo_auth.local.env (gitignored)::
+    python tools/mixamo_download.py prepare --scene-id s123 --seed 123 \\
+      --actors 3 --cache-dir /mnt/shared/mixamo --local-dir models/mixamo/realistic \\
+      --selection-out s123.assets.json --manifest-out s123.cache.json
 
-        MIXAMO_TOKEN=...
-        MIXAMO_CHARACTER=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+    python tools/mixamo_download.py prepare --selection-in s123.assets.json \\
+      --cache-dir /mnt/shared/mixamo --manifest-out s123.cache.json
 
-  Or export those env vars / create a Modal secret named ``mixamo``.
+Legacy commands (not used by scene prep)::
 
-Examples::
-
-  python tools/mixamo_download.py --prompt          # paste token interactively
+  python tools/mixamo_download.py --prompt          # legacy interactive mode
   python tools/mixamo_download.py --limit 20         # smoke test
   python tools/mixamo_download.py --names Jogging,Running --loco-only
   python tools/mixamo_download.py --gui              # Electron login helper
@@ -26,19 +24,43 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import fcntl
+import getpass
+import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
 _VENDOR = _ROOT / "third_party" / "mixamo-downloader"
 _DEFAULT_OUT = _ROOT / "models" / "mixamo" / "realistic"
-_AUTH_FILE = _ROOT / "configs" / "mixamo_auth.local.env"
 _CATALOG = _ROOT / "configs" / "mixamo_catalog.json"
+_API_URL = "https://www.mixamo.com/api/v1/"
+
+# Direct script invocation leaves only tools/ on sys.path.
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from lbmca.synth.mixamo_assets import (
+    DEFAULT_CATALOG,
+    SKIN,
+    Asset,
+    AssetError,
+    _write_json,
+    load_catalog,
+    read_resolved,
+    resolve_selection,
+    select_scene,
+    validate_product_id,
+)
 
 _LOCO_RE = re.compile(
     r"\b(walk|walking|jog|jogging|run|running|sprint|strafe|crawl|"
@@ -54,19 +76,6 @@ _PRIOR = {
     "running": 3.1,
     "sprint": 3.5,
 }
-
-
-def _load_auth_file(path: Path) -> dict[str, str]:
-    if not path.is_file():
-        return {}
-    out: dict[str, str] = {}
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        out[k.strip()] = v.strip().strip('"').strip("'")
-    return out
 
 
 def _fetch_primary_character(token: str) -> str | None:
@@ -94,24 +103,21 @@ def _fetch_primary_character(token: str) -> str | None:
 
 
 def _resolve_auth(prompt: bool) -> tuple[str, str]:
-    file_auth = _load_auth_file(_AUTH_FILE)
-    token = (os.environ.get("MIXAMO_TOKEN") or file_auth.get("MIXAMO_TOKEN") or "").strip()
-    character = (
-        os.environ.get("MIXAMO_CHARACTER") or file_auth.get("MIXAMO_CHARACTER") or ""
-    ).strip()
-    if prompt or not token:
+    token = os.environ.get("MIXAMO_TOKEN", "").strip()
+    character = os.environ.get("MIXAMO_CHARACTER", "").strip()
+    if prompt:
         print(
             "\nMixamo auth (Bearer token — not your Adobe password):\n"
             "  1. Log in at https://www.mixamo.com\n"
             "  2. DevTools (F12) → Console → localStorage.access_token\n"
             "  3. Paste the token below\n"
         )
-        token = input("MIXAMO_TOKEN: ").strip().strip('"').strip("'")
+        token = getpass.getpass("MIXAMO_TOKEN: ").strip().strip('"').strip("'")
     if not character and token:
         character = _fetch_primary_character(token) or ""
         if character:
             print(f"[mixamo] resolved primary character {character[:8]}…", flush=True)
-    if prompt or not character:
+    if prompt and not character:
         print(
             "\nCharacter UUID: open any animation, DevTools → Network,\n"
             "copy character_id from /api/v1/products/...?character_id=<uuid>\n"
@@ -119,10 +125,190 @@ def _resolve_auth(prompt: bool) -> tuple[str, str]:
         character = input("MIXAMO_CHARACTER: ").strip().strip('"').strip("'")
     if not token or not character:
         raise SystemExit(
-            "Missing MIXAMO_TOKEN or MIXAMO_CHARACTER. "
-            f"Set env vars or write {_AUTH_FILE}"
+            "Missing MIXAMO_TOKEN or MIXAMO_CHARACTER in the environment."
         )
     return token, character
+
+
+class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Authorization is unredirected; only credential-free CDN GETs may redirect.
+        if req.full_url.startswith(_API_URL) or urllib.parse.urlsplit(newurl).scheme != "https":
+            raise AssetError("unexpected Mixamo response redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class MixamoFetcher:
+    """Fetch one pinned skin or motion on a cache miss, reading auth only then."""
+
+    def __init__(self, cache_dir: Path | str, *, opener=None, sleep=time.sleep):
+        self.lock_path = Path(cache_dir) / "locks" / "upstream-export.lock"
+        self._opener = opener or urllib.request.build_opener(_HTTPSRedirect()).open
+        self._sleep = sleep
+
+    def _request(self, request, label, read, *, timeout):
+        post = request.get_method() == "POST"
+        for attempt in range(4):
+            try:
+                with self._opener(request, timeout=timeout) as response:
+                    return read(response)
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                retry_after = (exc.headers or {}).get("Retry-After", "")
+                exc.close()
+                # Do not resubmit ambiguous POSTs; the server may have accepted
+                # the first job. 429 is an explicit refusal, so it is safe.
+                transient = status == 429 or (not post and (status == 408 or 500 <= status < 600))
+                if not transient or attempt == 3:
+                    suffix = " (submission may have been accepted)" if post and status >= 500 else ""
+                    raise AssetError(f"{label} failed (HTTP {status}){suffix}") from None
+                delay = min(8, int(retry_after)) if retry_after.isdecimal() and len(retry_after) < 6 else 2 ** attempt
+            except (OSError, http.client.HTTPException):
+                if post or attempt == 3:
+                    suffix = " (submission may have been accepted)" if post else ""
+                    raise AssetError(f"{label} could not reach Mixamo{suffix}") from None
+                delay = 2 ** attempt
+            self._sleep(delay)
+
+    def _json(self, token: str, route: str, *, payload: dict | None = None) -> dict:
+        body = None if payload is None else json.dumps(payload).encode()
+        request = urllib.request.Request(
+            _API_URL + route, data=body,
+            headers={"Accept": "application/json", "Content-Type": "application/json",
+                     "X-Api-Key": "mixamo2", "X-Requested-With": "XMLHttpRequest"},
+        )
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            data = self._request(request, "Mixamo API", json.load, timeout=30)
+        except ValueError:
+            raise AssetError("invalid Mixamo JSON response") from None
+        if not isinstance(data, dict):
+            raise AssetError("unexpected Mixamo API response")
+        return data
+
+    def _payload(self, token: str, asset: Asset) -> tuple[str, dict]:
+        export = asset.export
+        fmt = export.get("format")
+        if fmt not in ("fbx7", "fbx7_2019"):
+            raise AssetError("catalog must pin a Mixamo binary FBX export format")
+        if asset.role == SKIN:
+            character_id = validate_product_id(asset.upstream_id)
+            if export.get("mesh") != "t-pose":
+                raise AssetError("catalog must pin a Mixamo T-pose skin export")
+            return character_id, {
+                "character_id": character_id, "product_name": asset.name,
+                "type": "Character", "gms_hash": None,
+                "preferences": {"format": fmt, "mesh": export["mesh"]},
+            }
+        cid = validate_product_id(export.get("character_id"))
+        if export.get("fps") not in (24, 30, 60) or export.get("reducekf") not in (0, 1, 2):
+            raise AssetError("catalog must pin valid Mixamo FPS and key reduction")
+        if export.get("skin") is not False or type(export.get("in_place")) is not bool:
+            raise AssetError("catalog must pin motion-only export and root-motion mode")
+        query = urllib.parse.urlencode({"similar": 0, "character_id": cid})
+        product = self._json(token, f"products/{validate_product_id(asset.upstream_id)}?{query}")
+        if product.get("id", asset.upstream_id) != asset.upstream_id or product.get("type", "Motion") != "Motion":
+            raise AssetError("Mixamo did not return the pinned individual motion")
+        details = product.get("details")
+        gms = details.get("gms_hash") if isinstance(details, dict) else None
+        if not isinstance(gms, dict) or not gms.get("model-id"):
+            raise AssetError("Mixamo motion has no exportable gms_hash")
+        try:
+            params = gms.get("params", [])
+            if not isinstance(params, str):
+                params = ",".join(format(float(row[1]), ".12g") for row in params)
+        except (TypeError, ValueError, IndexError, KeyError):
+            raise AssetError("unsupported Mixamo motion parameters") from None
+        return cid, {
+            "character_id": cid, "product_name": product.get("name") or asset.name,
+            "type": "Motion", "gms_hash": [{**gms, "params": params, "inplace": export["in_place"]}],
+            "preferences": {"format": fmt, "skin": "false", "fps": str(export["fps"]),
+                            "reducekf": str(export["reducekf"])},
+        }
+
+    def __call__(self, asset: Asset, dest: Path) -> None:
+        token = os.environ.get("MIXAMO_TOKEN", "").strip()
+        if not token:
+            raise AssetError("cache miss and MIXAMO_TOKEN is unavailable in asset prep")
+        if not asset.upstream_id:
+            raise AssetError("catalog asset has no upstream product ID")
+        character_id, payload = self._payload(token, asset)
+        # Older API responses require monitoring by character ID, where a new
+        # export can overwrite an in-flight job. Serialize export+monitor pairs.
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            submission = self._json(token, "animations/export", payload=payload)
+            monitor_id = validate_product_id(submission.get("uuid") or character_id)
+            url = None
+            for attempt in range(60):
+                result = self._json(token, f"characters/{monitor_id}/monitor")
+                if result.get("status") == "completed":
+                    url = result.get("job_result")
+                    break
+                if result.get("status") == "failed":
+                    raise AssetError("Mixamo export job failed")
+                if attempt < 59:
+                    self._sleep(2)
+            location = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+            if location.scheme != "https" or not location.hostname or location.username is not None:
+                raise AssetError("Mixamo export did not return an HTTPS FBX download")
+
+        def copy_fbx(response):
+            with dest.open("wb") as target:
+                shutil.copyfileobj(response, target)
+                length = response.headers.get("Content-Length", "")
+                if length.isdecimal() and target.tell() != int(length):
+                    raise http.client.IncompleteRead(b"")
+
+        # Never attach the Bearer token to signed download requests.
+        self._request(urllib.request.Request(url), "Mixamo FBX download", copy_fbx, timeout=120)
+
+
+def _prepare(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Prepare one pinned Mixamo scene selection")
+    parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
+    parser.add_argument("--scene-id")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--actors", type=int, default=3)
+    parser.add_argument("--selection-in", type=Path)
+    parser.add_argument("--selection-out", type=Path)
+    parser.add_argument("--manifest-out", type=Path, required=True)
+    parser.add_argument("--cache-dir", type=Path, required=True)
+    parser.add_argument("--local-dir", type=Path)
+    parser.add_argument("--offline", action="store_true", help="Never fetch from Mixamo")
+    args = parser.parse_args(argv)
+    if args.selection_in and (args.scene_id is not None or args.seed is not None):
+        parser.error("--selection-in excludes --scene-id and --seed")
+    if not args.selection_in and (args.scene_id is None or args.seed is None or not args.selection_out):
+        parser.error("new selections need --scene-id, --seed and --selection-out")
+    if any(p and p.resolve() == args.manifest_out.resolve() for p in (args.selection_in, args.selection_out)):
+        parser.error("selection and resolution manifest must use different files")
+    try:
+        catalog = load_catalog(args.catalog)
+        if args.selection_in:
+            selection = json.loads(args.selection_in.read_text())
+        else:
+            selection = select_scene(catalog, args.scene_id, args.seed, args.actors)
+        if args.selection_out:
+            if args.selection_out.exists() and json.loads(args.selection_out.read_text()) != selection:
+                raise AssetError("selection-out already contains a different selection")
+            args.selection_out.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(args.selection_out, selection)
+        recorded = json.loads(args.manifest_out.read_text()) if args.manifest_out.exists() else None
+        fetcher = None if args.offline else MixamoFetcher(args.cache_dir)
+        manifest = resolve_selection(
+            catalog, selection, args.cache_dir, local_dir=args.local_dir, fetcher=fetcher,
+            recorded=recorded,
+        )
+        read_resolved(args.cache_dir, manifest)
+        args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(args.manifest_out, recorded or manifest)
+        print(json.dumps(manifest["stats"], sort_keys=True))
+    except (OSError, ValueError, AssetError) as exc:
+        print(f"[mixamo prep] {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _slug(name: str) -> str:
@@ -388,6 +574,9 @@ def run_download(
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "prepare":
+        return _prepare(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=_DEFAULT_OUT, help="models/mixamo/realistic")
     ap.add_argument("--limit", type=int, default=None, help="Cap downloads (smoke test)")
@@ -416,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.write_auth_example:
         example = _ROOT / "configs" / "mixamo_auth.local.env.example"
         example.write_text(
-            "# Copy to mixamo_auth.local.env (gitignored)\n"
+            "# Environment variable names; provide values in the process environment.\n"
             "MIXAMO_TOKEN=\n"
             "MIXAMO_CHARACTER=\n"
         )
@@ -431,12 +620,6 @@ def main(argv: list[str] | None = None) -> int:
         return launch_gui()
 
     token, character = _resolve_auth(prompt=args.prompt)
-    _AUTH_FILE.write_text(
-        f"# gitignored — do not commit\n"
-        f"MIXAMO_TOKEN={token}\n"
-        f"MIXAMO_CHARACTER={character}\n"
-    )
-    print(f"[mixamo] saved auth to {_AUTH_FILE}", flush=True)
 
     rc = run_download(
         token=token,

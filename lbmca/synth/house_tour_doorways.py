@@ -4,12 +4,172 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 DOORWAY_PASS_INDEX_BASE = 100
+THROAT_CLEARANCE_M = 0.01
+# Stop the visibility cast just in front of the overlay plane, so the wall
+# face itself cannot self-occlude a pixel at the measured boundary.
+APERTURE_DEPTH_EPS_M = 0.0005
+
+
+@dataclass(frozen=True)
+class DoorwayFaces:
+    """Verified interior connection, expressed in the portal's local axes.
+
+    The face rows are (signed wall depth, left, right, bottom Z, top Z),
+    ordered along the horizontal normal. Tangent offsets are relative to xy.
+    """
+
+    id: str
+    rooms: tuple[int, int]
+    xy: tuple[float, float]
+    normal_xy: tuple[float, float]
+    faces: tuple[tuple[float, ...], tuple[float, ...]]
+
+    def __post_init__(self):
+        bounds = np.asarray(self.faces, dtype=float)
+        if (
+            self.rooms[0] == self.rooms[1]
+            or not np.isfinite(self.xy).all()
+            or not np.isclose(np.linalg.norm(self.normal_xy), 1.0)
+            or bounds.shape != (2, 5)
+            or not np.isfinite(bounds).all()
+            or bounds[0, 0] >= bounds[1, 0]
+            or np.any(bounds[:, 1] >= bounds[:, 2])
+            or np.any(bounds[:, 3] >= bounds[:, 4])
+        ):
+            raise ValueError(f"unverified or degenerate doorway {self.id}")
+
+    def corners(self) -> np.ndarray:
+        n = np.asarray(self.normal_xy)
+        u = np.array([-n[1], n[0]])
+        quads = []
+        for depth, left, right, bottom, top in self.faces:
+            base = np.asarray(self.xy) + depth * n
+            quads.append([(*tuple(base + x * u), z) for x, z in
+                          ((left, bottom), (right, bottom), (right, top), (left, top))])
+        return np.asarray(quads)
+
+
+def doorway_exit_distances(
+    portal: DoorwayFaces,
+    origin: np.ndarray,
+    directions: np.ndarray,
+    clip_start: np.ndarray,
+    clip_end: np.ndarray,
+) -> np.ndarray:
+    """Return ray distances to the verified exit, before occlusion, or NaN.
+
+    Directions are unit world-space rays sharing a perspective camera origin.
+    Clip distances are per-ray distances, not camera-axis depths.
+    """
+    normal = np.asarray(portal.normal_xy)
+    tangent = np.array([-normal[1], normal[0]])
+    local = origin[:2] - portal.xy
+    s0, u0 = local @ normal, local @ tangent
+    ds, du = directions[:, :2] @ normal, directions[:, :2] @ tangent
+    dz = directions[:, 2]
+    faces = np.asarray(portal.faces)
+    positive = ds > 0.0
+    enter = faces[np.where(positive, 0, 1)]
+    leave = faces[np.where(positive, 1, 0)]
+    crosses = np.abs(ds) > 1e-10
+    denom = np.where(crosses, ds, 1.0)
+    t_in = (enter[:, 0] - s0) / denom
+    t_out = (leave[:, 0] - s0) / denom
+    transit = t_in < 0.0
+    # Inside the wall slab, the start of the visible segment must be inside
+    # the interpolated aperture, not adjacent wall on the same side.
+    t_check = np.where(transit, clip_start, t_in)
+    frac = np.where(transit, (t_check - t_in) / (t_out - t_in), 0.0)
+    limits = enter[:, 1:] + frac[:, None] * (leave[:, 1:] - enter[:, 1:])
+    u_in, z_in = u0 + t_check * du, origin[2] + t_check * dz
+    u_out, z_out = u0 + t_out * du, origin[2] + t_out * dz
+    eps = 1e-6
+    valid = (
+        crosses & (t_out > clip_start) & (t_out + THROAT_CLEARANCE_M <= clip_end)
+        & (u_in > limits[:, 0] + eps) & (u_in < limits[:, 1] - eps)
+        & (z_in > limits[:, 2] + eps) & (z_in < limits[:, 3] - eps)
+        & (u_out > leave[:, 1] + eps) & (u_out < leave[:, 2] - eps)
+        & (z_out > leave[:, 3] + eps) & (z_out < leave[:, 4] - eps)
+    )
+    return np.where(valid, t_out, np.nan)
+
+
+def doorway_opening_distances(
+    portal: DoorwayFaces,
+    origin: np.ndarray,
+    directions: np.ndarray,
+    clip_start: np.ndarray,
+    clip_end: np.ndarray,
+) -> np.ndarray:
+    """Depth of the visible mouth, without clipping it against the far jamb."""
+    normal = np.asarray(portal.normal_xy)
+    tangent = np.array([-normal[1], normal[0]])
+    local = origin[:2] - portal.xy
+    s0, u0 = local @ normal, local @ tangent
+    ds, du = directions[:, :2] @ normal, directions[:, :2] @ tangent
+    faces = np.asarray(portal.faces)
+    near, far = faces[np.where(ds > 0, 0, 1)], faces[np.where(ds > 0, 1, 0)]
+    crosses = np.abs(ds) > 1e-10
+    denom = np.where(crosses, ds, 1.0)
+    t_near, t_far = (near[:, 0] - s0) / denom, (far[:, 0] - s0) / denom
+    transit = t_near < clip_start
+    t_face = np.where(transit, t_far, t_near)
+    face = np.where(transit[:, None], far, near)
+    u_face = u0 + t_face * du
+    z_face = origin[2] + t_face * directions[:, 2]
+    valid = (
+        crosses & (t_face >= clip_start) & (t_face <= clip_end)
+        & (u_face > face[:, 1]) & (u_face < face[:, 2])
+        & (z_face > face[:, 3]) & (z_face < face[:, 4])
+    )
+    # When the entry is clipped off, expose the exit only to rays whose first
+    # visible point is in the throat; do not make a hole in nearby solid wall.
+    frac = np.clip((clip_start - t_near) / (t_far - t_near), 0, 1)[:, None]
+    aperture_at_clip = (1 - frac) * near[:, 1:] + frac * far[:, 1:]
+    u_clip = u0 + clip_start * du
+    z_clip = origin[2] + clip_start * directions[:, 2]
+    in_throat = (
+        (u_clip > aperture_at_clip[:, 0]) & (u_clip < aperture_at_clip[:, 1])
+        & (z_clip > aperture_at_clip[:, 2]) & (z_clip < aperture_at_clip[:, 3])
+    )
+    return np.where(valid & (~transit | in_throat), t_face, np.nan)
+
+
+def doorway_pixel_bounds(corners, world_to_clip, width, height):
+    """Conservative half-open pixel bounds of the two frustum-clipped faces."""
+    hom = np.concatenate((corners, np.ones((*corners.shape[:2], 1))), axis=-1)
+    visible = []
+    for polygon in hom @ np.asarray(world_to_clip).T:
+        points = list(polygon)
+        for axis in range(3):
+            for sign in (-1, 1):
+                if not points:
+                    break
+                clipped = []
+                prev = points[-1]
+                prev_d = prev[3] + sign * prev[axis]
+                for cur in points:
+                    cur_d = cur[3] + sign * cur[axis]
+                    if (prev_d >= 0) != (cur_d >= 0):
+                        clipped.append(prev + (cur - prev) * (prev_d / (prev_d - cur_d)))
+                    if cur_d >= 0:
+                        clipped.append(cur)
+                    prev, prev_d = cur, cur_d
+                points = clipped
+        visible.extend(p[:2] / p[3] for p in points if p[3] > 0)
+    if not visible:
+        return None
+    pixels = (np.asarray(visible) * [1, -1] + 1) * [width / 2, height / 2]
+    lo = np.maximum(0, np.floor(pixels.min(axis=0)).astype(int))
+    hi = np.minimum([width, height], np.ceil(pixels.max(axis=0)).astype(int))
+    return int(lo[0]), int(lo[1]), int(hi[0]), int(hi[1])
 
 
 def room_records_from_rooms(rooms) -> list[dict]:
@@ -81,6 +241,172 @@ def snap_doorway_normal(
     if abs(dx) >= abs(dy):
         return (1.0 if dx >= 0.0 else -1.0), 0.0
     return 0.0, (1.0 if dy >= 0.0 else -1.0)
+
+
+def clamp_portal_to_shared_wall(
+    portal: dict,
+    rooms_by_id: dict[int, dict] | None,
+    *,
+    edge_margin_m: float = 0.02,
+    max_wall_height_m: float = 2.70,
+    only_if_exceeds_by_m: float = 0.15,
+) -> dict:
+    """Soft-clamp portal width if it clearly overruns the shared wall segment.
+
+    Only shrinks width when it exceeds the shared tangent span by
+    ``only_if_exceeds_by_m`` (avoids undoing modest enlarge). Height is left
+    alone (floor-AABB height shrink was too aggressive).
+    """
+    out = dict(portal)
+    if not rooms_by_id:
+        return out
+    try:
+        ra = rooms_by_id.get(int(out.get("a", -1)))
+        rb = rooms_by_id.get(int(out.get("b", -1)))
+    except Exception:
+        return out
+    if ra is None or rb is None:
+        return out
+    ab = ra.get("bounds_xy")
+    bb = rb.get("bounds_xy")
+    if not ab or not bb:
+        return out
+
+    cx, cy = float(out["center"][0]), float(out["center"][1])
+    nx, ny = float(out["normal"][0]), float(out["normal"][1])
+    nlen = math.hypot(nx, ny) or 1.0
+    nx, ny = nx / nlen, ny / nlen
+    margin = max(0.0, float(edge_margin_m))
+
+    (ax0, ay0), (ax1, ay1) = ab
+    (bx0, by0), (bx1, by1) = bb
+    if abs(nx) >= abs(ny):
+        y0 = max(float(ay0), float(by0)) + margin
+        y1 = min(float(ay1), float(by1)) - margin
+        half_max = max(0.0, min(abs(cy - y0), abs(cy - y1)))
+    else:
+        x0 = max(float(ax0), float(bx0)) + margin
+        x1 = min(float(ax1), float(bx1)) - margin
+        half_max = max(0.0, min(abs(cx - x0), abs(cx - x1)))
+
+    max_w = 2.0 * half_max
+    cur_w = float(out.get("width") or 0.95)
+    # Only clamp when clearly past the wall ends (keeps +25% enlarge intact).
+    if half_max > 0.25 and cur_w > max_w + float(only_if_exceeds_by_m):
+        out["width"] = float(max_w)
+    return out
+
+
+def camera_facing_portal_face(
+    portal: dict,
+    cam_pos: np.ndarray,
+    *,
+    half_t: float | None = None,
+    pullback_m: float = 0.03,
+) -> dict:
+    """Return a copy of ``portal`` snapped toward the camera-facing wall face.
+
+    Offset from midplane toward the camera by ``half_t - pullback_m`` so the
+    plane sits slightly *into* the wall (not floating in the room). ``half_t``
+    defaults to ``portal['wall_half_t']`` or 0.08 m.
+    """
+    out = dict(portal)
+    center = np.asarray(out["center"], dtype=np.float64)
+    normal = np.asarray(out["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal[:2])) or 1.0
+    n = np.array([float(normal[0]) / nlen, float(normal[1]) / nlen, 0.0], dtype=np.float64)
+    ht = float(half_t) if half_t is not None else float(out.get("wall_half_t") or 0.08)
+    ht = float(min(0.16, max(0.04, ht)))
+    pull = float(max(0.0, min(ht - 0.015, pullback_m)))
+    offset = max(0.015, ht - pull)
+    cam = np.asarray(cam_pos, dtype=np.float64).reshape(3)
+    # Offset from midplane toward the camera, then pull slightly into the wall.
+    side = -1.0 if float(np.dot(n, center - cam)) > 0.0 else 1.0
+    out["center"] = (center + side * offset * n).tolist()
+    out["wall_half_t"] = ht
+    out["face_side"] = float(side)
+    out["face_offset_m"] = float(offset)
+    return out
+
+
+def snap_portal_face_from_cam_ray(
+    portal: dict,
+    cam_pos: np.ndarray,
+    *,
+    hit_xyz: np.ndarray | None,
+    pullback_m: float = 0.03,
+    half_t: float | None = None,
+) -> dict:
+    """Place portal on the visible wall using a camera→opening ray hit when valid.
+
+    ``hit_xyz`` should be the first scene hit along cam→midplane-center. If that
+    hit lies near the portal wall slab, use it (pulled slightly into the wall
+    along the normal). Otherwise fall back to ``camera_facing_portal_face``.
+    """
+    mid = np.asarray(portal["center"], dtype=np.float64)
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal[:2])) or 1.0
+    n = np.array([float(normal[0]) / nlen, float(normal[1]) / nlen, 0.0], dtype=np.float64)
+    ht = float(half_t) if half_t is not None else float(portal.get("wall_half_t") or 0.08)
+    ht = float(min(0.16, max(0.04, ht)))
+    cam = np.asarray(cam_pos, dtype=np.float64).reshape(3)
+    side = -1.0 if float(np.dot(n, mid - cam)) > 0.0 else 1.0
+
+    if hit_xyz is not None:
+        hit = np.asarray(hit_xyz, dtype=np.float64).reshape(3)
+        # Signed distance of hit from midplane along normal.
+        s = float(np.dot(hit - mid, n))
+        # Accept hits on the camera-facing half of the wall slab (with slack).
+        if abs(s) <= ht + 0.06 and s * side >= -0.02:
+            pull = float(max(0.0, min(0.05, pullback_m)))
+            # Pull from the hit toward midplane (into the wall).
+            face_c = hit - side * pull * n
+            out = dict(portal)
+            out["center"] = face_c.tolist()
+            out["wall_half_t"] = ht
+            out["face_side"] = float(side)
+            out["face_offset_m"] = float(abs(np.dot(face_c - mid, n)))
+            out["snap_mode"] = "cam_ray_hit"
+            return out
+
+    out = camera_facing_portal_face(portal, cam, half_t=ht, pullback_m=pullback_m)
+    out["snap_mode"] = "half_t_pullback"
+    return out
+
+
+def portal_opening_line_of_sight(
+    portal: dict,
+    cam_pos: np.ndarray,
+    *,
+    first_hit_dist: float | None,
+    half_t: float | None = None,
+    slack_m: float = 0.10,
+    min_facing: float = 0.12,
+) -> bool:
+    """True if the camera can see through the opening (not just the adjacent wall).
+
+    Requires a minimum facing angle and that nothing solid blocks the ray to the
+    portal midplane before the near-face depth.
+    """
+    mid = np.asarray(portal["center"], dtype=np.float64)
+    cam = np.asarray(cam_pos, dtype=np.float64).reshape(3)
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal[:2])) or 1.0
+    n = np.array([float(normal[0]) / nlen, float(normal[1]) / nlen, 0.0], dtype=np.float64)
+    to_mid = mid - cam
+    dist = float(np.linalg.norm(to_mid))
+    if dist < 0.15 or dist > 25.0:
+        return False
+    # Facing: camera should not be looking edge-on along the wall.
+    facing = abs(float(np.dot(to_mid / dist, n)))
+    if facing < float(min_facing):
+        return False
+    ht = float(half_t) if half_t is not None else float(portal.get("wall_half_t") or 0.08)
+    # Allow hits at/after the near face; block if solid is clearly in front of the opening.
+    near_face_dist = max(0.05, dist - ht - float(slack_m))
+    if first_hit_dist is not None and float(first_hit_dist) < near_face_dist:
+        return False
+    return True
 
 
 def portals_from_rooms(rooms, *, mid_z: float | None = None, width: float = 0.95, height: float = 2.05) -> list[dict]:
@@ -351,6 +677,109 @@ def project_doorway_quad(
         return None
     return pix
 
+
+def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone chain convex hull. Returns CCW hull without repeating first point."""
+    pts = sorted({(float(x), float(y)) for x, y in points})
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def project_doorway_slab_hull(
+    portal: dict,
+    *,
+    c2w: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+    blender_cam: bool | None = None,
+    min_depth: float = 0.05,
+    max_depth: float = 14.0,
+    thickness: float = 0.30,
+) -> list[tuple[float, float]] | None:
+    """Screen convex hull of both portal faces at ±thickness/2 along the normal.
+
+    Covers parallax of the thick OBB better than a zero-thickness mid-plane quad.
+    Falls back to ``project_doorway_quad`` if the hull cannot be formed.
+    """
+    center = np.asarray(portal["center"], dtype=np.float64)
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal)) or 1.0
+    normal = normal / nlen
+    half_t = 0.5 * float(thickness)
+    pix_all: list[tuple[float, float]] = []
+    for sign in (-1.0, 1.0):
+        face = dict(portal)
+        face["center"] = (center + sign * half_t * normal).tolist()
+        poly = project_doorway_quad(
+            face,
+            c2w=c2w,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            width=width,
+            height=height,
+            blender_cam=blender_cam,
+            min_depth=min_depth,
+            max_depth=max_depth,
+        )
+        if poly:
+            pix_all.extend(poly)
+    if len(pix_all) < 3:
+        return project_doorway_quad(
+            portal,
+            c2w=c2w,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            width=width,
+            height=height,
+            blender_cam=blender_cam,
+            min_depth=min_depth,
+            max_depth=max_depth,
+        )
+    hull = _convex_hull_2d(pix_all)
+    if len(hull) < 3:
+        return project_doorway_quad(
+            portal,
+            c2w=c2w,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            width=width,
+            height=height,
+            blender_cam=blender_cam,
+            min_depth=min_depth,
+            max_depth=max_depth,
+        )
+    us = [p[0] for p in hull]
+    vs = [p[1] for p in hull]
+    if max(us) < 0.0 or min(us) > float(width - 1) or max(vs) < 0.0 or min(vs) > float(height - 1):
+        return None
+    return hull
+
+
 def _load_camera_arrays(camera_npz: Path) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Load (T_or_c2w [N,4,4], K [N,3,3] or [3,3]) from Inf2/packed camera.npz."""
     cam = np.load(camera_npz, allow_pickle=True)
@@ -410,14 +839,14 @@ def doorway_frame(portal: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.
         [
             0.5 * float(portal.get("width") or 0.95),
             0.5 * float(portal.get("height") or 2.05),
-            0.10,  # default ±0.10m along portal normal; overridden by thickness args
+            0.15,  # default ±0.15m along portal normal; overridden by thickness args
         ],
         dtype=np.float64,
     )
     return center, tangent, up, normal, half
 
 
-def doorway_slab_bounds(portal: dict, *, thickness: float = 0.20) -> tuple[np.ndarray, np.ndarray]:
+def doorway_slab_bounds(portal: dict, *, thickness: float = 0.30) -> tuple[np.ndarray, np.ndarray]:
     """Axis-aligned world AABB around the oriented doorway slab (debug/fallback)."""
     center, tangent, up, normal, half = doorway_frame(portal)
     half_t = 0.5 * float(thickness)
@@ -468,7 +897,7 @@ def ray_obb_doorway_t(
     direction: np.ndarray,
     portal: dict,
     *,
-    thickness: float = 0.20,
+    thickness: float = 0.30,
 ) -> float | None:
     """Nearest positive ray hit against an oriented doorway rectangle extruded ±thickness/2."""
     center, tangent, up, normal, _half = doorway_frame(portal)
@@ -500,7 +929,7 @@ def doorway_fallback_screen_poly(
     blender_cam: bool = True,
     min_depth: float = 0.25,
     max_depth: float = 25.0,
-    pad_px: float = 18.0,
+    pad_px: float = 28.0,
 ) -> list[tuple[float, float]] | None:
     """Small screen bbox around projected doorway center/corners when clipped poly is empty."""
     c2w = np.asarray(c2w, dtype=np.float64)
@@ -612,6 +1041,300 @@ def dilate_mask(mask: np.ndarray, px: int = 2) -> np.ndarray:
     return out
 
 
+def _portal_far_side_ok(
+    portal: dict,
+    cam_pos: np.ndarray,
+    probe_xyz: np.ndarray,
+    *,
+    wall_half_t: float,
+    rooms: list[dict] | None = None,
+    cam_room_id: int | None = None,
+) -> bool:
+    """True if probe is past wall thickness on the opposite side of the portal from the camera."""
+    mid = np.asarray(portal["center"], dtype=np.float64)
+    normal = np.asarray(portal["normal"], dtype=np.float64)
+    nlen = float(np.linalg.norm(normal[:2])) or 1.0
+    n = np.array([float(normal[0]) / nlen, float(normal[1]) / nlen, 0.0], dtype=np.float64)
+    cam = np.asarray(cam_pos, dtype=np.float64).reshape(3)
+    probe = np.asarray(probe_xyz, dtype=np.float64).reshape(3)
+    s_cam = float(np.dot(cam - mid, n))
+    s_probe = float(np.dot(probe - mid, n))
+    ht = max(0.04, float(wall_half_t))
+    # Must cross the midplane and clear ~half-wall into the far room.
+    # Use 0.5*ht (not full ht): probe at t0+2*ht lands near the far face (~ht
+    # past midplane), and float error would reject abs(s_probe) < ht.
+    if s_cam * s_probe >= 0.0:
+        return False
+    if abs(s_probe) < 0.5 * ht:
+        return False
+    if rooms is not None:
+        from lbmca.synth.house_tour_layout import assign_room_id
+
+        a = portal.get("a")
+        b = portal.get("b")
+        allowed = {int(x) for x in (a, b) if x is not None}
+        rooms_by_id = {int(r["id"]): r for r in rooms if r.get("id") is not None}
+
+        def _side_of_room(rid: int) -> float:
+            rc = rooms_by_id.get(int(rid), {}).get("center") or mid
+            return float(np.dot(np.asarray(rc, dtype=np.float64).reshape(3) - mid, n))
+
+        # Prefer portal endpoint whose center lies on the probe side (handles nested
+        # Inf2 AABBs where assign_room_id(probe) can still return the near room).
+        far_by_side = None
+        for rid in allowed:
+            if _side_of_room(rid) * s_probe > 0.0:
+                far_by_side = int(rid)
+                break
+        if far_by_side is not None:
+            if cam_room_id is not None and int(far_by_side) == int(cam_room_id):
+                return False
+            return True
+
+        rid = assign_room_id(float(probe[0]), float(probe[1]), rooms)
+        if rid is None:
+            # Outside all AABBs but still past the wall — accept geometric cross.
+            return True
+        if allowed and rid not in allowed:
+            return False
+        if cam_room_id is not None and int(rid) == int(cam_room_id):
+            return False
+    return True
+
+
+def ray_enters_other_room(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    portal: dict,
+    *,
+    wall_half_t: float | None = None,
+    ray_first_hit_dist=None,
+    rooms: list[dict] | None = None,
+    cam_room_id: int | None = None,
+    depth_eps: float = 0.02,
+    probe_wall_mult: float = 2.0,
+) -> bool:
+    """Criterion: ray hits portal slab, clear to opening, probe past wall into other room."""
+    ht = float(wall_half_t) if wall_half_t is not None else float(portal.get("wall_half_t") or 0.10)
+    ht = float(min(0.20, max(0.04, ht)))
+    slab_t = 2.0 * ht
+    t0 = ray_obb_doorway_t(origin, direction, portal, thickness=slab_t)
+    if t0 is None or float(t0) < 0.15:
+        return False
+    # t0 is near-face of the portal slab; +2*ht reaches ~far face. Tiny margin
+    # keeps the probe clearly past wall half-thickness under float error.
+    probe_t = float(t0) + float(probe_wall_mult) * ht + 1e-3
+    origin = np.asarray(origin, dtype=np.float64).reshape(3)
+    direction = np.asarray(direction, dtype=np.float64).reshape(3)
+    dlen = float(np.linalg.norm(direction)) or 1.0
+    direction = direction / dlen
+    probe = origin + probe_t * direction
+    if not _portal_far_side_ok(
+        portal,
+        origin,
+        probe,
+        wall_half_t=ht,
+        rooms=rooms,
+        cam_room_id=cam_room_id,
+    ):
+        return False
+    # Occlusion last: scene.ray_cast is expensive; skip when geometry already rejects.
+    if ray_first_hit_dist is not None:
+        d_hit = ray_first_hit_dist(origin, direction, float(t0) + 0.05)
+        if d_hit is not None and float(d_hit) < float(t0) - float(depth_eps):
+            return False
+    return True
+
+
+def rasterize_room_entry_mask(
+    mask: np.ndarray,
+    portal: dict,
+    poly: list[tuple[float, float]],
+    *,
+    c2w: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    blender_cam: bool = True,
+    ray_first_hit_dist=None,
+    rooms: list[dict] | None = None,
+    cam_room_id: int | None = None,
+    depth_eps: float = 0.02,
+    stride: int = 2,
+    value: int = 1,
+    probe_wall_mult: float = 2.0,
+    gate_dilate_px: int = 0,
+) -> int:
+    """Mask pixels whose rays enter another room through this doorway (portal-gated).
+
+    Candidates come from the projected opening polygon. Acceptance uses
+    ``ray_enters_other_room`` (portal slab hit + clear LOS + far probe past wall
+    thickness). Stride>1 samples a grid then fills a stride×stride block; positives
+    are refined at stride 1 in a 1-ring neighborhood for clean edges.
+    """
+    h, w = mask.shape[:2]
+    if len(poly) < 3:
+        return 0
+    cand = np.zeros((h, w), dtype=np.uint8)
+    rasterize_polygon(cand, poly, value=1)
+    # Modest screen-space pad so oblique rays that still hit the OBB are tested.
+    dilate_px = max(0, int(gate_dilate_px))
+    if dilate_px > 0:
+        cand = dilate_mask(cand, px=dilate_px)
+    ys, xs = np.nonzero(cand)
+    if len(ys) == 0:
+        return 0
+
+    c2w = np.asarray(c2w, dtype=np.float64)
+    cam_pos = c2w[:3, 3]
+    R = c2w[:3, :3]
+    ht = float(portal.get("wall_half_t") or 0.10)
+    step = max(1, int(stride))
+
+    def _dir_at(xk: int, yk: int) -> np.ndarray:
+        u = float(xk) + 0.5
+        v = float(yk) + 0.5
+        if blender_cam:
+            dcam = np.array([(u - cx) / fx, -(v - cy) / fy, -1.0], dtype=np.float64)
+        else:
+            dcam = np.array([(u - cx) / fx, (v - cy) / fy, 1.0], dtype=np.float64)
+        dw = dcam @ R.T
+        nrm = float(np.linalg.norm(dw)) or 1.0
+        return dw / nrm
+
+    out = np.zeros((h, w), dtype=np.uint8)
+    # Coarse pass.
+    for k in range(len(xs)):
+        yk, xk = int(ys[k]), int(xs[k])
+        if step > 1 and ((yk % step) != 0 or (xk % step) != 0):
+            continue
+        direction = _dir_at(xk, yk)
+        if ray_enters_other_room(
+            cam_pos,
+            direction,
+            portal,
+            wall_half_t=ht,
+            ray_first_hit_dist=ray_first_hit_dist,
+            rooms=rooms,
+            cam_room_id=cam_room_id,
+            depth_eps=depth_eps,
+            probe_wall_mult=probe_wall_mult,
+        ):
+            if step == 1:
+                out[yk, xk] = 1
+            else:
+                out[yk : min(h, yk + step), xk : min(w, xk + step)] = 1
+
+    if step > 1:
+        out = ((out > 0) & (cand > 0)).astype(np.uint8)
+        # Refine edges: re-test candidates in a stride-ring around positives.
+        refine = dilate_mask(out, px=max(1, step))
+        refine = ((refine > 0) & (cand > 0) & (out == 0)).astype(np.uint8)
+        rys, rxs = np.nonzero(refine)
+        for k in range(len(rxs)):
+            yk, xk = int(rys[k]), int(rxs[k])
+            direction = _dir_at(xk, yk)
+            if ray_enters_other_room(
+                cam_pos,
+                direction,
+                portal,
+                wall_half_t=ht,
+                ray_first_hit_dist=ray_first_hit_dist,
+                rooms=rooms,
+                cam_room_id=cam_room_id,
+                depth_eps=depth_eps,
+                probe_wall_mult=probe_wall_mult,
+            ):
+                out[yk, xk] = 1
+
+    written = 0
+    vis = out > 0
+    if np.any(vis):
+        mask[vis] = value
+        written = int(np.count_nonzero(vis))
+    return written
+
+
+def score_room_entry_agreement(
+    mask: np.ndarray,
+    portals: list[dict],
+    *,
+    c2w: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    blender_cam: bool = True,
+    ray_first_hit_dist=None,
+    rooms: list[dict] | None = None,
+    cam_room_id: int | None = None,
+    sample_stride: int = 8,
+    probe_wall_mult: float = 2.0,
+    depth_eps: float = 0.02,
+) -> dict:
+    """Estimate FN/FP rates vs room-entry criterion on a pixel grid sample."""
+    h, w = mask.shape[:2]
+    c2w = np.asarray(c2w, dtype=np.float64)
+    cam_pos = c2w[:3, 3]
+    R = c2w[:3, :3]
+    step = max(1, int(sample_stride))
+    tp = fp = fn = tn = 0
+
+    def _dir_at(xk: int, yk: int) -> np.ndarray:
+        u = float(xk) + 0.5
+        v = float(yk) + 0.5
+        if blender_cam:
+            dcam = np.array([(u - cx) / fx, -(v - cy) / fy, -1.0], dtype=np.float64)
+        else:
+            dcam = np.array([(u - cx) / fx, (v - cy) / fy, 1.0], dtype=np.float64)
+        dw = dcam @ R.T
+        nrm = float(np.linalg.norm(dw)) or 1.0
+        return dw / nrm
+
+    for yk in range(0, h, step):
+        for xk in range(0, w, step):
+            direction = _dir_at(xk, yk)
+            should = False
+            for portal in portals:
+                if ray_enters_other_room(
+                    cam_pos,
+                    direction,
+                    portal,
+                    wall_half_t=float(portal.get("wall_half_t") or 0.10),
+                    ray_first_hit_dist=ray_first_hit_dist,
+                    rooms=rooms,
+                    cam_room_id=cam_room_id,
+                    depth_eps=depth_eps,
+                    probe_wall_mult=probe_wall_mult,
+                ):
+                    should = True
+                    break
+            got = bool(mask[yk, xk] > 0)
+            if should and got:
+                tp += 1
+            elif should and not got:
+                fn += 1
+            elif (not should) and got:
+                fp += 1
+            else:
+                tn += 1
+    n = tp + fp + fn + tn
+    pos = tp + fn
+    neg = tn + fp
+    return {
+        "n_checked": int(n),
+        "tp": int(tp),
+        "fp": int(fp),
+        "fn": int(fn),
+        "tn": int(tn),
+        "fn_rate": float(fn / pos) if pos else 0.0,
+        "fp_rate": float(fp / neg) if neg else 0.0,
+        "precision": float(tp / (tp + fp)) if (tp + fp) else 1.0,
+        "recall": float(tp / pos) if pos else 1.0,
+    }
+
+
 def rasterize_polygon_with_occlusion(
     mask: np.ndarray,
     portal: dict,
@@ -628,7 +1351,7 @@ def rasterize_polygon_with_occlusion(
     depth_eps: float = 0.08,
     stride: int = 1,
     value: int = 1,
-    slab_thickness: float = 0.20,
+    slab_thickness: float = 0.30,
     dilate_px: int = 0,
 ) -> int:
     """Fill visible doorway pixels into a 2D mask via frustum poly + camera rays.
@@ -710,7 +1433,11 @@ def rasterize_polygon_with_occlusion(
 
 def save_doorway_masks_tensor(masks_thw: np.ndarray, out_path: Path) -> dict[str, Any]:
     """Save stacked binary doorway masks [T, H, W] (uint8, values {0, 1}) as a .pt tensor."""
-    arr = (np.asarray(masks_thw) > 0).astype(np.uint8)
+    arr = np.asarray(masks_thw)
+    if arr.dtype == np.bool_:
+        arr = arr.view(np.uint8)
+    elif arr.dtype != np.uint8 or arr.max(initial=0) > 1:
+        arr = (arr > 0).astype(np.uint8)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     try:

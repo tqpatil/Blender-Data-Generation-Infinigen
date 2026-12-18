@@ -1,8 +1,7 @@
 """Shared Mixamo actor helpers for Blender synth scripts.
 
-Uses FULL Mixamo pose (rotations + bone locations). Only hips root translation
-is muted for in-place / path-driven locomotion — stripping other bone locations
-is what caused Remy's noodle arms.
+The legacy retarget transfers bone rotations only. The house-tour motion baker
+measures native root travel separately and solves foot targets on the skin rig.
 """
 
 from __future__ import annotations
@@ -239,6 +238,7 @@ def configure_actor_nla_timing(
     max_action_span: int = 180,
     loop: bool = True,
     allow_repeat: bool | None = None,
+    frame_start: int = 0,
 ):
     """Map an actor action onto the shared output clock via NLA.
 
@@ -261,37 +261,39 @@ def configure_actor_nla_timing(
             arm, action, max_action_span=max_action_span
         )
     if loop:
-        _add_looped_strip(
+        strips = _add_looped_strip(
             track,
             action,
             f"LB_{action.name}",
-            0.0,
-            float(n_frames - 1),
+            float(frame_start),
+            float(frame_start + n_frames - 1),
             f0,
             f1,
             span,
             allow_repeat=bool(allow_repeat),
             blend=8.0,
         )
+        strips[0].blend_in = 0.0
     else:
-        strip = track.strips.new(f"LB_{action.name}", 0, action)
+        strip = track.strips.new(f"LB_{action.name}", frame_start, action)
         strip.action_frame_start = f0
         strip.action_frame_end = f1
         strip.scale = 1.0
         strip.blend_type = "REPLACE"
         strip.influence = 1.0
-        strip.frame_start = 0.0
-        strip.frame_end = float(n_frames - 1)
+        strip.frame_start = float(frame_start)
+        strip.frame_end = float(frame_start + n_frames - 1)
         strip.extrapolation = "HOLD_FORWARD"
         _configure_strip_blend(strip, 8.0)
+        strip.blend_in = 0.0
     _enable_nla(arm)
     bpy.context.view_layer.update()
     return {
         "action": action.name,
         "action_frame_start": f0,
         "action_frame_end": f1,
-        "output_frame_start": 0,
-        "output_frame_end": n_frames - 1,
+        "output_frame_start": frame_start,
+        "output_frame_end": frame_start + n_frames - 1,
         "loop": bool(loop),
         "allow_repeat": bool(allow_repeat),
         "native_span": span,
@@ -510,6 +512,34 @@ def configure_actor_mode_nla(
     }
 
 
+def import_fbx_on_scene_clock(**kwargs):
+    """Prevent Blender's FBX importer from replacing the house-tour render FPS."""
+    import bpy
+
+    render = bpy.context.scene.render
+    requested_fps, requested_base = render.fps, render.fps_base
+    before = set(bpy.data.actions)
+    try:
+        bpy.ops.import_scene.fbx(**kwargs)
+        # Blender 4.2's FBX importer converts FBX timestamps with integer
+        # scene.render.fps, then leaves both scene FPS fields changed.
+        scale = (requested_fps / requested_base) / render.fps
+        if abs(scale - 1.0) > 1e-6:
+            for action in set(bpy.data.actions) - before:
+                origin = float(action.frame_range[0])
+                for fc in action.fcurves:
+                    for key in fc.keyframe_points:
+                        x, left, right = key.co.x, key.handle_left.x, key.handle_right.x
+                        key.co.x = origin + (x - origin) * scale
+                        key.handle_left.x = origin + (left - origin) * scale
+                        key.handle_right.x = origin + (right - origin) * scale
+                    fc.update()
+                if action.use_frame_range:
+                    action.frame_end = origin + (action.frame_end - origin) * scale
+    finally:
+        render.fps, render.fps_base = requested_fps, requested_base
+
+
 def load_mixamo_action(anim: Path, global_scale: float = 1.0):
     """Import a Mixamo FBX solely for its action; discard temporary objects."""
     import bpy
@@ -517,7 +547,7 @@ def load_mixamo_action(anim: Path, global_scale: float = 1.0):
     anim = Path(anim)
     before = set(bpy.data.objects)
     before_actions = set(bpy.data.actions)
-    bpy.ops.import_scene.fbx(
+    import_fbx_on_scene_clock(
         filepath=str(anim),
         use_anim=True,
         ignore_leaf_bones=True,
@@ -712,6 +742,7 @@ def ground_final_nla(
     n_frames: int,
     sample_count: int = 18,
     eps: float = 0.03,
+    frame_start: int = 0,
 ):
     """Ground the final evaluated NLA once, then validate its whole vertical range.
 
@@ -726,7 +757,7 @@ def ground_final_nla(
     count = max(4, min(int(sample_count), n_frames))
     frames = sorted(
         {
-            int(round(i * (n_frames - 1) / max(1, count - 1)))
+            frame_start + int(round(i * (n_frames - 1) / max(1, count - 1)))
             for i in range(count)
         }
     )
@@ -794,6 +825,7 @@ def final_nla_envelope(
     n_frames: int,
     sample_count: int = 24,
     padding: float = 0.12,
+    frame_start: int = 0,
 ):
     """Conservative horizontal radius of the final evaluated actor about root."""
     import bpy
@@ -805,7 +837,7 @@ def final_nla_envelope(
     count = max(6, min(int(sample_count), n_frames))
     frames = sorted(
         {
-            int(round(i * (n_frames - 1) / max(1, count - 1)))
+            frame_start + int(round(i * (n_frames - 1) / max(1, count - 1)))
             for i in range(count)
         }
     )
@@ -1087,7 +1119,7 @@ def import_mixamo_actor(
         automatic_bone_orientation=False,
         global_scale=1.0,
     )
-    bpy.ops.import_scene.fbx(filepath=str(character), **fbx_kwargs)
+    import_fbx_on_scene_clock(filepath=str(character), **fbx_kwargs)
     probe = [o for o in bpy.data.objects if o not in before]
     probe_meshes = [o for o in probe if o.type == "MESH"]
     arr = mesh_world_pts(probe_meshes)
@@ -1105,7 +1137,7 @@ def import_mixamo_actor(
     # Pass 2: import character already scaled via FBX global_scale (preserves bind).
     before = set(bpy.data.objects)
     fbx_kwargs["global_scale"] = scale
-    bpy.ops.import_scene.fbx(filepath=str(character), **fbx_kwargs)
+    import_fbx_on_scene_clock(filepath=str(character), **fbx_kwargs)
     new_objs = [o for o in bpy.data.objects if o not in before]
     armatures = [o for o in new_objs if o.type == "ARMATURE"]
     meshes = [o for o in new_objs if o.type == "MESH"]
@@ -1123,7 +1155,7 @@ def import_mixamo_actor(
         _delete_objects(new_objs)
         before = set(bpy.data.objects)
         fbx_kwargs["use_anim"] = True
-        bpy.ops.import_scene.fbx(filepath=str(character), **fbx_kwargs)
+        import_fbx_on_scene_clock(filepath=str(character), **fbx_kwargs)
         new_objs = [o for o in bpy.data.objects if o not in before]
         armatures = [o for o in new_objs if o.type == "ARMATURE"]
         meshes = [o for o in new_objs if o.type == "MESH"]
@@ -1137,7 +1169,7 @@ def import_mixamo_actor(
         # Separate Walking FBX — same global_scale as character.
         before2 = set(bpy.data.objects)
         fbx_kwargs["use_anim"] = True
-        bpy.ops.import_scene.fbx(filepath=str(anim), **fbx_kwargs)
+        import_fbx_on_scene_clock(filepath=str(anim), **fbx_kwargs)
         anim_objs = [o for o in bpy.data.objects if o not in before2]
         anim_arms = [o for o in anim_objs if o.type == "ARMATURE"]
         if anim_arms and anim_arms[0].animation_data and anim_arms[0].animation_data.action:

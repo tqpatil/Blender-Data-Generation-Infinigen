@@ -1,0 +1,14 @@
+{
+  "version": "s819204-clean-rgb-mouth-v1",
+  "source": "Hand-traced camera-side wall/opening boundaries in clean 640x360 video before running the new masks. Corners are top-left, top-right, bottom-right, bottom-left in pixel-edge coordinates. The bottom is the threshold between the near jamb feet. The traces include visible throat surfaces and exclude foreground objects.",
+  "size": [640, 360],
+  "tolerance_px": 3,
+  "min_core_coverage": 0.99,
+  "max_local_spill_rate": 0.01,
+  "frames": {
+    "204": [[208, 36], [390, 62], [356, 269], [272, 317]],
+    "196": [[176, 14], [513, 0], [380, 347], [266, 331]],
+    "452": [[304, 121], [373, 130], [370, 271], [304, 295]],
+    "607": [[292, 138], [355, 121], [355, 323], [295, 280]]
+  }
+}
