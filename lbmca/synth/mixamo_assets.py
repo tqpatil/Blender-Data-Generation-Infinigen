@@ -37,6 +37,8 @@ LOCOMOTION = "locomotion"
 STATIONARY_EMOTE = "stationary_emote"
 TRANSLATING_EMOTE = "translating_emote"
 TRANSITION = "transition"
+# Unqualified library motions are cached, but never drawn as an actor role.
+LIBRARY_MOTION = "library_motion"
 ROLES = (SKIN, LOCOMOTION, STATIONARY_EMOTE, TRANSLATING_EMOTE, TRANSITION)
 _SCHEMA = 1
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -144,7 +146,7 @@ def load_catalog(path: Path | str = DEFAULT_CATALOG) -> Catalog:
         ))))})
         if not _ID.fullmatch(asset.id) or asset.id in assets or not asset.name or not asset.rig:
             raise ValueError(f"invalid or duplicate catalog asset: {asset.id!r}")
-        if asset.role not in ROLES or not isinstance(asset.export, dict):
+        if asset.role not in (*ROLES, LIBRARY_MOTION) or not isinstance(asset.export, dict):
             raise ValueError(f"invalid role/export for {asset.id}")
         if asset.upstream_id is not None and not _ID.fullmatch(asset.upstream_id):
             raise ValueError(f"invalid upstream ID for {asset.id}")
@@ -183,8 +185,8 @@ def _compatible(skin: Asset, motion: Asset) -> bool:
     )
 
 
-def _rank(pool, scene_key, role, slot):
-    return sorted(pool, key=lambda a: (_digest([scene_key, slot, role, a.id]), a.id))
+def _draw(pool, scene_key, role, slot):
+    return min(pool, key=lambda a: (_digest([scene_key, slot, role, a.id]), a.id))
 
 
 def select_scene(
@@ -206,13 +208,13 @@ def select_scene(
     actors = []
     seen = set()
     for slot in range(actor_count):
-        skin = _rank([a for a in skins if a.id not in seen] or skins, scene_key, SKIN, slot)[0]
+        skin = _draw([a for a in skins if a.id not in seen] or skins, scene_key, SKIN, slot)
         seen.add(skin.id)
         assets = {SKIN: skin.id}
         for role in ROLES[1:]:
             candidates = [a for a in by_role[role] if _compatible(skin, a)]
             if candidates:
-                assets[role] = _rank(candidates, scene_key, role, slot)[0].id
+                assets[role] = _draw(candidates, scene_key, role, slot).id
         actors.append({"slot": slot, "assets": assets})
     return {
         "schema_version": _SCHEMA, "catalog_version": catalog.version,
@@ -239,7 +241,7 @@ def _chosen(catalog: Catalog, selection: dict) -> dict[str, Asset]:
         skin = catalog.assets.get(selected[SKIN])
         for role, asset_id in selected.items():
             asset = catalog.assets.get(asset_id)
-            if not asset or asset.role != role or not skin or not _compatible(skin, asset):
+            if role not in ROLES or not asset or asset.role != role or not skin or not _compatible(skin, asset):
                 raise AssetError(f"invalid or incompatible {role} {asset_id} in slot {slot}")
             unique[asset_id] = asset
     return unique
@@ -458,13 +460,13 @@ def _resolve_asset(cache, asset, local_dir, fetcher, validator, expected_sha=Non
             return ref, origin
 
 
-def _resolve_assets(assets, cache_dir, local_dir, fetcher, validator, recorded=None):
+def _resolve_assets(assets, cache_dir, local_dir, fetcher, validator, recorded=None, progress=None):
     cache = Path(cache_dir)
     source = None if local_dir is None else Path(local_dir)
     stats = {"hits": 0, "bootstrapped": 0, "downloaded": 0}
     failures = {}
     refs = {}
-    for asset_id, asset in sorted(assets.items()):
+    for done, (asset_id, asset) in enumerate(sorted(assets.items()), 1):
         try:
             expected = None
             if recorded is not None:
@@ -478,15 +480,17 @@ def _resolve_assets(assets, cache_dir, local_dir, fetcher, validator, recorded=N
             stats[status] += 1
         except (OSError, AssetError) as exc:
             failures[asset_id] = str(exc)
+        if progress is not None:
+            progress(done, len(assets), stats, len(failures))
     if failures:
         raise SelectionResolutionError(failures, stats)
     return refs, stats
 
 
 def prepare_catalog(catalog: Catalog, cache_dir: Path | str, *,
-                    local_dir: Path | str | None = None, fetcher=None, validator=validate_fbx) -> dict:
-    """Warm the immutable cache once for every possible selection in the catalog."""
-    _, stats = _resolve_assets(catalog.assets, cache_dir, local_dir, fetcher, validator)
+                    local_dir: Path | str | None = None, fetcher=None, validator=validate_fbx, progress=None) -> dict:
+    """Warm the immutable cache, including stash-only motions if present."""
+    _, stats = _resolve_assets(catalog.assets, cache_dir, local_dir, fetcher, validator, progress=progress)
     return stats
 
 
