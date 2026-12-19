@@ -26,6 +26,9 @@ def _parse(argv=None):
     ap.add_argument("--out-blend", required=True)
     ap.add_argument("--layout-json", required=True)
     ap.add_argument("--frames", type=int, nargs=2, default=(1, 720))
+    ap.add_argument("--output-frames", type=int)
+    ap.add_argument("--camera-speed-scale", type=float, default=1.0)
+    ap.add_argument("--out-layout")
     ap.add_argument("--segments-out", required=True)
     ap.add_argument("--meta-out", default="")
     ap.add_argument("--blend-m", type=float, default=1.25)
@@ -63,14 +66,41 @@ def _slerp_clamped(prev, target, *, max_turn_deg: float):
     return a.slerp(b, t)
 
 
+def _retime_camera(scene, cam, baseline, output):
+    """Stretch all final camera transform curves, not objects or render FPS."""
+    from lbmca.synth.house_tour_timing import retimed_frame
+
+    def pose_at(frame):
+        i = math.floor(frame)
+        scene.frame_set(i, subframe=frame - i)
+        return cam.matrix_world.copy()
+
+    # Compare corresponding fractional samples, including both endpoints.
+    checks = [1 + (baseline - 1) * i / 32 for i in range(33)]
+    original = [pose_at(f) for f in checks]
+    for curve in cam.animation_data.action.fcurves:
+        if curve.data_path not in {"location", "rotation_quaternion"}:
+            raise ValueError(f"Unexpected animated camera channel {curve.data_path}")
+        for key in curve.keyframe_points:
+            key.co.x = retimed_frame(float(key.co.x), baseline, output)
+        curve.update()
+    scene.frame_end = output
+    for f, old in zip(checks, original, strict=True):
+        new = pose_at(retimed_frame(f, baseline, output))
+        if ((new.translation - old.translation).length > 2e-4
+                or any(abs(new[i][j] - old[i][j]) > 2e-4 for i in range(3) for j in range(3))):
+            raise ValueError(f"Camera pose changed at corresponding frame {f}")
+
+
 def main(argv=None):
     args = _parse(argv)
     import bpy
 
     from lbmca.synth.house_tour_camera_phases import (
-        build_camera_phases, exact_look_progress, verify_baked_location,
+        build_camera_phases, exact_look_progress, timed_trace, verify_baked_location,
     )
     from lbmca.synth.house_tour_layout import smoothed_look_targets
+    from lbmca.synth.house_tour_timing import camera_timing
 
     blend = Path(args.blend)
     out_blend = Path(args.out_blend)
@@ -78,6 +108,12 @@ def main(argv=None):
     frame_start, frame_end = int(args.frames[0]), int(args.frames[1])
     if frame_start != 1 or frame_end <= frame_start:
         raise ValueError("Camera export requires a 1-based timeline with at least two frames")
+    timing = camera_timing(frame_end, args.camera_speed_scale)
+    output_frames = timing["output_frames"]
+    if args.output_frames is not None and args.output_frames != output_frames:
+        raise ValueError("Output frame count does not match the pinned camera pacing")
+    if output_frames != frame_end and not args.out_layout:
+        raise ValueError("--out-layout is required for a retimed camera")
     layout = json.loads(layout_path.read_text())
     trace = layout["accepted_camera_rrt"]
     goals = layout["camera_goals"]
@@ -92,9 +128,6 @@ def main(argv=None):
     scene.frame_end = frame_end
     verify_baked_location(cam, trace, frame_end)
     fps = scene.render.fps / scene.render.fps_base
-    phases = build_camera_phases(
-        trace, goals, layout["orbits"], frame_count=frame_end, fps=fps,
-    )
     look_edges, progress_m = exact_look_progress(trace, goals, frame_end)
     looks = smoothed_look_targets(look_edges, progress_m, blend_m=float(args.blend_m))
 
@@ -131,6 +164,16 @@ def main(argv=None):
                 kp.interpolation = "LINEAR"
 
     verify_baked_location(cam, trace, frame_end)
+    if output_frames != frame_end:
+        _retime_camera(scene, cam, frame_end, output_frames)
+        trace = timed_trace(cam, trace, output_frames)
+    phases = build_camera_phases(trace, goals, layout["orbits"], frame_count=output_frames, fps=fps)
+    if args.out_layout:
+        layout["accepted_camera_rrt"] = trace
+        layout["camera_timing"] = phases["camera_timing"] = timing
+        layout["duration_sec"] = output_frames / fps
+        layout["matched_speed_mps"] = float(layout["path_length_m"]) * fps / (output_frames - 1)
+        Path(args.out_layout).write_text(json.dumps(layout, indent=2) + "\n")
     scene.frame_set(frame_start)
     out_blend.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out_blend))
@@ -145,11 +188,12 @@ def main(argv=None):
         "ok": True,
         "blend_in": str(blend),
         "blend_out": str(out_blend),
-        "n_frames": frame_end,
+        "n_frames": output_frames,
+        "camera_timing": timing,
         "path_length_baked_m": round(float(progress_m[-1]), 4),
-        "duration_sec": round(frame_end / fps, 4),
+        "duration_sec": round(output_frames / fps, 4),
         "n_orbit_frames": n_orbit,
-        "n_transit_frames": frame_end - n_orbit,
+        "n_transit_frames": output_frames - n_orbit,
         "n_segments": len(segments),
         "look_blend_m": float(args.blend_m),
         "max_turn_deg": float(args.max_turn_deg),

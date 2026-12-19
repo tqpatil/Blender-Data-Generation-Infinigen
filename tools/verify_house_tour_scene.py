@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lbmca.synth.doorway_mask_validation import compare_rgb_aperture
 from lbmca.synth.house_tour_batch import validate_scene_package
 from lbmca.synth.house_tour_camera_data import HouseTourReader
+from lbmca.synth.house_tour_timing import camera_timing
 
 
 def overlay_residual(rgb, doors, mask):
@@ -46,6 +47,11 @@ def main(argv=None):
         raise ValueError("Expected one native 720p binary mask per encoded RGB frame")
     if reader.timeline.get("playback_fps", reader.timeline["fps"]) != marker["fps"]:
         raise ValueError("Camera phase and scene manifest playback rates disagree")
+    timing = marker.get("camera_timing")
+    if timing is not None:
+        expected = camera_timing(timing["baseline_frames"], timing["requested_speed_scale"])
+        if timing != expected or reader.timeline.get("camera_timing") != timing or timing["output_frames"] != frame_count:
+            raise ValueError("Camera timing, phase metadata, and encoded frame count disagree")
     meta = json.loads((args.dataset / "doorway_mask_meta.json").read_text())
     if meta["mode"] != "flush_opening" or not meta["checked_exported_camera"]:
         raise ValueError("Expected production flush-opening masks checked against RGB calibration")

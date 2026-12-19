@@ -954,6 +954,42 @@ def _bvh_distance(bvh, xyz) -> float:
     return float(hit[3])
 
 
+def _point_in_static_view(scene, camera, camera_pos, point, bvh, project, *, ray_end_margin):
+    delta = point - camera_pos
+    dist = float(delta.length)
+    if dist < 0.55 or dist > 8.0:
+        return False
+    projected = project(scene, camera, point)
+    if projected.z <= 0 or not (.06 <= projected.x <= .94 and .08 <= projected.y <= .92):
+        return False
+    return bvh is None or bvh.ray_cast(camera_pos, delta / dist, max(0.05, dist - ray_end_margin))[0] is None
+
+
+def _turn_marker_bones(arm):
+    # Same naming convention as the motion bake. Use a shoe-center proxy
+    # between ankle and toe joints; an ankle alone can clear a cropped shoe.
+    by_name = {bone.name.lower(): bone.name for bone in arm.pose.bones}
+    markers = {}
+    for marker, suffixes in (
+        ("left_foot", ("leftfoot", "lefttoebase")),
+        ("right_foot", ("rightfoot", "righttoebase")),
+        ("hips", ("hips",)),
+    ):
+        names = tuple(next((name for lower, name in by_name.items() if lower.endswith(suffix)), None)
+                      for suffix in suffixes)
+        if all(names):
+            markers[marker] = names
+    return markers
+
+
+def _turn_marker_positions(arm, markers, depsgraph):
+    evaluated = arm.evaluated_get(depsgraph)
+    for marker, names in markers.items():
+        bones = [evaluated.pose.bones[name].head for name in names]
+        center = bones[0] if len(bones) == 1 else (bones[0] + bones[1]) * 0.5
+        yield marker, evaluated.matrix_world @ center
+
+
 def _validate_final_actor(
     *,
     root,
@@ -1242,7 +1278,13 @@ def main():
         walker_track,
     )
     from lbmca.synth.blender_actor_transitions import bake_motion, sample_clip
-    from lbmca.synth.house_tour_actor_visibility import schedule_emote, visible_translation
+    from lbmca.synth.house_tour_actor_visibility import (
+        schedule_emote,
+        showcase_acceptance,
+        showcase_motion_windows,
+        showcase_visibility,
+        visible_translation,
+    )
 
     rng = random.Random(int(args.seed))
     min_d = float(args.min_cam_dist)
@@ -2054,11 +2096,16 @@ def main():
         # Time-aligned frustum + unobstructed LOS visibility across the clip.
         time_vis_frames = 0
         visible_motion = {}
+        windows = showcase_motion_windows(motion_track) if intent else {}
+        turn_start, turn_stop = windows.get("step_turn", (0, 0))
+        markers = None
+        torso_visible, turn_visible, turn_yaws = set(), {}, {}
         try:
             from bpy_extras.object_utils import world_to_camera_view
             from mathutils import Vector
 
-            cam_obj = bpy.context.scene.camera or next(
+            scene = bpy.context.scene
+            cam_obj = scene.camera or next(
                 (o for o in bpy.data.objects if o.type == "CAMERA"), None
             )
             if cam_obj is not None and actor_root_xy:
@@ -2067,33 +2114,48 @@ def main():
                 # miss a brief join entirely.
                 vis_step = 1 if intent is not None else 4
                 for fi in range(0, min(n_out, len(actor_root_xy)), vis_step):
-                    bpy.context.scene.frame_set(fi + frame_start)
+                    scene.frame_set(fi + frame_start)
                     bpy.context.view_layer.update()
                     cpos = cam_obj.matrix_world.translation
+                    if turn_stop and turn_start - 1 <= fi < turn_stop:
+                        try:
+                            turn_yaws[fi] = float(root_obj.rotation_euler.z)
+                            if fi >= turn_start:
+                                if markers is None:
+                                    markers = _turn_marker_bones(arm)
+                                if markers:
+                                    turn_visible[fi] = {
+                                        name for name, point in _turn_marker_positions(
+                                            arm, markers, bpy.context.evaluated_depsgraph_get(),
+                                        )
+                                        if _point_in_static_view(
+                                            scene, cam_obj, cpos, point, static_obstacle_bvh,
+                                            world_to_camera_view, ray_end_margin=.02,
+                                        )
+                                    }
+                        except Exception as exc:
+                            # Missing showcase evidence must not change the
+                            # legacy visible-transitions acceptance path.
+                            print(f"[inject] warn showcase turn visibility failed: {exc}", flush=True)
+                            turn_visible.clear()
+                            markers = {}
                     ax, ay = actor_root_xy[fi]
                     tgt = Vector((float(ax), float(ay), float(floor_z) + 1.1))
-                    delta = tgt - cpos
-                    dist = float(delta.length)
-                    if dist < 0.55 or dist > 8.0:
+                    if not _point_in_static_view(scene, cam_obj, cpos, tgt, static_obstacle_bvh,
+                                                 world_to_camera_view, ray_end_margin=.30):
                         continue
-                    projected = world_to_camera_view(bpy.context.scene, cam_obj, tgt)
-                    if projected.z <= 0 or not (.06 <= projected.x <= .94 and .08 <= projected.y <= .92):
-                        continue
-                    vdir = delta / dist
-                    if static_obstacle_bvh is not None:
-                        hit_loc, _hn, _hi, _hd = static_obstacle_bvh.ray_cast(
-                            cpos, vdir, max(0.05, dist - 0.30)
-                        )
-                        if hit_loc is not None:
-                            continue
                     span = min(vis_step, n_out - fi)
                     time_vis_frames += span
                     if motion_track is not None:
                         phase = motion_track[fi].phase
                         visible_motion[phase] = visible_motion.get(phase, 0) + span
+                        if intent:
+                            torso_visible.add(fi)
         except Exception as exc:
             print(f"[inject] warn time_vis_frames failed: {exc}", flush=True)
             time_vis_frames = 0
+            torso_visible.clear()
+            turn_visible.clear()
 
         if intent and args.require_visible_transitions and not visible_translation(visible_motion):
             reject_motion(intent, native_clip.id, "insufficient_visible_emote_and_join")
@@ -2131,6 +2193,10 @@ def main():
                 "visibility_score": round(float(cand.get("visibility_score", 0.0)), 4),
                 "time_aligned_visible_frames": int(time_vis_frames),
                 "visible_motion_frames_estimate": visible_motion,
+                **({"showcase_visibility": showcase_visibility(
+                    windows, frame_start=frame_start, fps=fps, torso_visible=torso_visible,
+                    turn_visible=turn_visible, root_yaws=turn_yaws,
+                )} if intent else {}),
                 "walker_visible_frames": int(time_vis_frames) if role == "walker" else None,
                 "anim": anim_name,
                 "loco": display_name(loco_path, "locomotion") if did_walk and loco_path else None,
@@ -2212,6 +2278,7 @@ def main():
         "translating_intents_completed": {
             intent: sum(a.get("intent") == intent for a in placed) for intent in ("return", "onward")
         },
+        "showcase_acceptance": showcase_acceptance(placed),
         "room_quotas": room_quotas,
         "room_summary": room_summary,
         "orbits": orbits,

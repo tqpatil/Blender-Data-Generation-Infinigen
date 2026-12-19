@@ -7,11 +7,15 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from lbmca.synth.house_tour_batch import file_sha256, item_identity, make_batch
 from lbmca.synth.mixamo_assets import (
     DEFAULT_CATALOG,
     LOCOMOTION,
@@ -26,6 +30,7 @@ from lbmca.synth.mixamo_assets import (
     select_scene,
     substitute_asset,
 )
+from tools import pin_house_tour_catalog as pin, prepare_house_tour_assets as prep
 from tools.mixamo_download import MixamoFetcher, main as download_main
 
 
@@ -316,6 +321,227 @@ class MixamoTransportTests(_CatalogFixture):
                 fetcher(catalog.assets["test-skin"], self.root / "unused.fbx")
         self.assertEqual(len(requests), 1)
         self.assertNotIn("synthetic", str(rejected.exception))
+
+
+class HouseTourAssetCliTests(_CatalogFixture):
+    TOKEN = "synthetic-fixture-token"
+
+    def setUp(self):
+        super().setUp()
+        self.rows.append(_row("test-emote", STATIONARY_EMOTE, upstream_id=str(UUID(int=4))))
+        self.catalog()
+        self.output = self.root / "expanded.json"
+        self.pin_args = ["--base", str(self.catalog_path), "--out", str(self.output),
+                         "--version", "expanded", "--skins", "12", "--emotes", "16", "--pages", "2"]
+
+    def run_cli(self, command, args, *, auth=True):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {"MIXAMO_TOKEN": self.TOKEN} if auth else {}
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                status = command(args)
+            except SystemExit as exc:
+                status = exc.code
+        self.assertNotIn(self.TOKEN, stdout.getvalue() + stderr.getvalue())
+        return status, json.loads(stdout.getvalue()) if stdout.getvalue() else None, stderr.getvalue()
+
+    def test_seeded_discovery_to_exact_partition_cache_and_offline_rerun(self):
+        calls, sleeps, exports = [], [], []
+        reverse = False
+
+        def products(kind, number, name):
+            return [{"type": kind, "id": str(UUID(int=n)), "name": f"{name} {n}"} for n in number]
+
+        def upstream(request, *, timeout):
+            url = urlsplit(request.full_url)
+            calls.append(url.path)
+            if url.hostname == "assets.example.invalid":
+                self.assertIsNone(request.get_header("Authorization"))
+                return _Response(_fbx(SKIN if exports[-1]["type"] == "Character" else STATIONARY_EMOTE))
+            self.assertEqual(url.hostname, "www.mixamo.com")
+            self.assertEqual(request.get_header("Authorization"), f"Bearer {self.TOKEN}")
+            self.assertNotIn(self.TOKEN, request.full_url)
+            if url.path.endswith("/products"):
+                if len(calls) == 1:
+                    raise urllib.error.HTTPError(request.full_url, 429, "", {"Retry-After": "1"}, None)
+                query = parse_qs(url.query, keep_blank_values=True)
+                page = int(query["page"][0])
+                kind = query["type"][0]
+                if kind == "Character":
+                    rows = products(kind, range(100 + (page - 1) * 10, 100 + page * 10), "Skin")
+                    rows += products(kind, [1], "Existing skin under a local catalog alias")
+                    rows += [{"type": kind, "name": self.TOKEN, "id": str(UUID(int=999))}]
+                else:
+                    rows = products(kind, range(200 + (page - 1) * 12, 200 + page * 12), "Standing gesture")
+                    rows += products(kind, [4], "Existing emote under a local catalog alias")
+                    rows += products(kind, [996], "Sitting Idle")
+                    rows += products("MotionPack", [998], "Unusable motion pack")
+                    rows += [None, {"type": kind, "name": "Bad upstream ID", "id": "bad-id"}]
+                return _Response(json.dumps({"results": rows[::-1] if reverse else rows}).encode())
+            if "/products/" in url.path:
+                return _Response(json.dumps({"id": url.path.rsplit("/", 1)[-1], "type": "Motion",
+                                             "details": {"gms_hash": {"model-id": "fixture",
+                                                                      "params": []}}}).encode())
+            if url.path.endswith("/animations/export"):
+                exports.append(json.loads(request.data))
+                return _Response(json.dumps({"uuid": _JOB_ID}).encode())
+            self.assertTrue(url.path.endswith(f"/characters/{_JOB_ID}/monitor"))
+            return _Response(b'{"status":"completed","job_result":"https://assets.example.invalid/file.fbx"}')
+
+        def factory(cache_dir):
+            return MixamoFetcher(cache_dir, opener=upstream, sleep=sleeps.append)
+
+        with patch.object(pin, "MixamoFetcher", factory):
+            status, pinned, error = self.run_cli(pin.main, self.pin_args)
+            self.assertEqual((status, error), (0, ""))
+            self.assertEqual(sleeps, [1])
+            self.assertEqual(pinned["sha256"], file_sha256(self.output))
+            self.assertEqual((pinned["added_skins"], pinned["added_emotes"]), (12, 16))
+            self.assertEqual((pinned["source_skin_candidates"], pinned["source_emote_candidates"]), (21, 25))
+            reverse = True
+            same = self.root / "same.json"
+            args = [str(same) if arg == str(self.output) else arg for arg in self.pin_args]
+            self.assertEqual(self.run_cli(pin.main, args)[0], 0)
+            self.assertEqual(same.read_bytes(), self.output.read_bytes())
+            different = self.root / "different.json"
+            args = [str(different) if arg == str(self.output) else arg for arg in self.pin_args]
+            self.assertEqual(self.run_cli(pin.main, [*args, "--seed", "4"])[0], 0)
+            self.assertNotEqual(load_catalog(different).assets.keys(), load_catalog(same).assets.keys())
+
+        catalog = load_catalog(self.output)
+        self.assertNotIn(self.TOKEN, self.output.read_text())
+        self.assertTrue({row["id"] for row in self.rows} <= catalog.assets.keys())
+        self.assertTrue(all(str(UUID(int=n)) not in catalog.assets for n in (1, 4, 996, 998, 999)))
+        draws = [select_scene(catalog, "same-scene", seed, 3) for seed in range(24)]
+        for seed, draw in enumerate(draws):
+            self.assertEqual(draw, select_scene(catalog, "same-scene", seed, 3))
+            self.assertEqual(len({a["assets"][SKIN] for a in draw["actors"]}), 3)
+        metrics = batch_metrics(draws)
+        self.assertGreaterEqual(len(metrics["role_counts"][SKIN]), 10)
+        self.assertGreaterEqual(len(metrics["role_counts"][STATIONARY_EMOTE]), 13)
+        self.assertGreater(len({tuple(a["assets"].items()) for d in draws for a in d["actors"]}), 50)
+
+        batch = make_batch(name="randomized", count=2, start_seed=771, partition_size=1, max_actors=1,
+                           asset_catalog="/catalog.json", mixamo_pool="/cache", catalog_sha256=pinned["sha256"])
+        batch_path = self.root / "batch.json"
+        batch_path.write_text(json.dumps(batch))
+        item = item_identity(batch, 1)
+        expected = set()
+        for seed in item["seed_candidates"]:
+            choice = select_scene(catalog, f"{item['run_id']}/{seed}", seed, 1)
+            expected.update(choice["actors"][0]["assets"].values())
+        self.assertLess(len(expected), len(catalog.assets))
+        self.assertTrue(any(catalog.assets[aid].role == SKIN and aid not in {r["id"] for r in self.rows}
+                            for aid in expected))
+        self.assertTrue(any(catalog.assets[aid].role == STATIONARY_EMOTE and aid not in {r["id"] for r in self.rows}
+                            for aid in expected))
+        common = ["--cache-dir", str(self.cache), "--batch-config", str(batch_path),
+                  "--partition-index", "1", "--partition-index", "1"]
+        args = ["--catalog", str(self.output), *common]
+        with patch.object(prep, "MixamoFetcher", factory):
+            n_calls = len(calls)
+            status, _, error = self.run_cli(prep.main, ["--catalog", str(different), *common])
+            self.assertEqual(status, 1)
+            self.assertIn("SHA-256", error)
+            self.assertEqual(len(calls), n_calls)
+            self.assertFalse(self.cache.exists())
+            status, warmed, error = self.run_cli(prep.main, args)
+            self.assertEqual((status, error), (0, ""))
+            self.assertEqual(warmed["scene_candidates"], len(item["seed_candidates"]))
+            self.assertEqual(warmed["unique_assets_prepared"], len(expected))
+            self.assertEqual(warmed["downloaded"], len(expected))
+            self.assertEqual(len(exports), len(expected))
+            self.assertEqual(
+                {p.stem for p in (self.cache / "entries").glob("*.json")},
+                {catalog.assets[aid].key for aid in expected},
+            )
+            n_calls = len(calls)
+            for mode in ([], ["--offline"]):
+                status, resumed, error = self.run_cli(prep.main, [*args, *mode], auth=False)
+                self.assertEqual((status, error), (0, ""))
+                self.assertEqual((resumed["hits"], resumed["downloaded"]), (len(expected), 0))
+            self.assertEqual(len(calls), n_calls)
+
+    def test_rejected_auth_and_bad_listings_do_not_publish(self):
+        calls = []
+
+        def unauthorized(request, *, timeout):
+            calls.append(request)
+            raise urllib.error.HTTPError(request.full_url, 403, self.TOKEN, {}, None)
+
+        status, _, error = self.run_cli(pin.main, self.pin_args, auth=False)
+        self.assertEqual(status, 2)
+        self.assertIn("MIXAMO_TOKEN is required", error)
+        fetcher = MixamoFetcher(self.cache, opener=unauthorized, sleep=lambda _: self.fail("retried auth"))
+        with patch.object(pin, "MixamoFetcher", return_value=fetcher):
+            status, _, error = self.run_cli(pin.main, self.pin_args)
+            self.assertEqual(status, 1)
+            self.assertIn("refresh", error)
+            self.assertEqual(len(calls), 1)
+        for body, message in [(b'{"results":{}}', "missing results array"),
+                              (b'{"results":[]}', "only 0 new skin candidates")]:
+            fetcher = MixamoFetcher(self.cache, opener=lambda *a, **k: _Response(body))
+            with patch.object(pin, "MixamoFetcher", return_value=fetcher):
+                status, _, error = self.run_cli(pin.main, self.pin_args)
+                self.assertEqual(status, 1)
+                self.assertIn(message, error)
+        self.assertFalse(self.output.exists())
+
+    def test_catalog_publish_never_replaces_concurrent_writer(self):
+        original_link = os.link
+
+        def publish_competitor(source, target):
+            target.write_bytes(self.catalog_path.read_bytes())
+            original_link(source, target)
+
+        original = json.loads(self.catalog_path.read_text())
+        with patch.object(pin.os, "link", publish_competitor):
+            with self.assertRaisesRegex(AssetError, "already exists"):
+                pin._publish(self.output, {**original, "version": "another"})
+        self.assertEqual(self.output.read_bytes(), self.catalog_path.read_bytes())
+        self.assertEqual(list(self.root.glob(".expanded.json.*")), [])
+        status, _, error = self.run_cli(pin.main, self.pin_args)
+        self.assertEqual(status, 2)
+        self.assertIn("already exists", error)
+
+    def test_auth_failure_preserves_bootstrap_progress_for_retry(self):
+        local = self.root / "skin.fbx"
+        local.write_bytes(_fbx(SKIN))
+        self.rows[0].update(local_path=local.name, local_sha256=file_sha256(local))
+        self.catalog()
+        calls = []
+
+        def unauthorized(request, *, timeout):
+            calls.append(request)
+            raise urllib.error.HTTPError(request.full_url, 401, self.TOKEN, {}, None)
+
+        fetcher = MixamoFetcher(self.cache, opener=unauthorized, sleep=lambda _: self.fail("retried auth"))
+        args = ["--all-assets", "--catalog", str(self.catalog_path), "--cache-dir", str(self.cache),
+                "--local-dir", str(self.root)]
+        with patch.object(prep, "MixamoFetcher", return_value=fetcher):
+            status, _, error = self.run_cli(prep.main, args)
+            self.assertEqual(status, 1)
+            self.assertIn("refresh it and rerun", error)
+            self.assertIn("2 unresolved", error)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(list((self.cache / "entries").glob("*.json"))), 1)
+            status, _, error = self.run_cli(prep.main, args, auth=False)
+            self.assertEqual(status, 1)
+            self.assertIn("MIXAMO_TOKEN is required for upstream cache misses", error)
+            self.assertIn("2 unresolved", error)
+            self.assertEqual(len(calls), 1)
+
+        def fetch(asset, dest):
+            calls.append(asset.id)
+            dest.write_bytes(_fbx(asset.role))
+
+        with patch.object(prep, "MixamoFetcher", return_value=fetch):
+            status, resumed, error = self.run_cli(prep.main, args)
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual((resumed["hits"], resumed["downloaded"], resumed["bootstrapped"]), (1, 2, 0))
+        self.assertEqual(set(calls[1:]), {"test-motion", "test-emote"})
+        status, offline, error = self.run_cli(prep.main, [*args, "--offline"], auth=False)
+        self.assertEqual((status, error, offline["hits"]), (0, "", 3))
 
 
 if __name__ == "__main__":
