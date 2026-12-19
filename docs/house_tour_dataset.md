@@ -54,6 +54,11 @@ distinct casts for 128 scene IDs, including 52 skins, 99 stationary emotes,
 five translating emotes, two locomotion and two transition clips. Repeating the
 same scene IDs returned the same choices. These are candidate draws, not
 placements; use `inject_meta.json` for the actors that survived validation.
+Across the six furnished showcase screens, seven actors passed placement:
+six distinct skins, five stationary emote assets, and two translating emote
+assets. Only one of the two translating actors passed the stricter showcase
+visibility gate. This is a bounded acceptance search, not an estimate of
+placement yield for the whole dataset.
 
 ## Submit and resume
 
@@ -240,6 +245,15 @@ under its original seed, a changed budget on resume, overlapping host
 controllers, and a scratch cap. Those are admission tests, not measurements
 of real 8/16/20-GPU render throughput.
 
+On the fixed-host backend, a Linux container with one A10 resumed the same
+169-frame scene after a one-minute controller cutoff. Four overlapping
+submissions were refused while the detached worker held the host lock. It
+finished under a five-CPU/one-GPU budget: two serial CUDA shards used 694
+summed GPU-worker seconds at four samples per pixel, six mask chunks used
+1,638 summed worker seconds, and publishing took 22 seconds including
+encoding and validation. The verified 163 MB package decoded both streams
+and matched the masks on all 111 frames with measurable tint.
+
 The retimed 169-frame Modal smoke resumed after a controller time limit,
 rejected an overlapping submit, and finished with four CUDA shards and a
 peak reservation of 17 CPU slots. At four samples per pixel the shards used
@@ -249,12 +263,27 @@ including encoding and validation. The verified package was 163 MB. These
 are measurements on one five-room scene, not a forecast of the production
 sample or acceptance rate.
 
+The fixed-host CLI was exercised in one Linux container with one A10. With a
+budget of five CPUs and one GPU, the controller stopped mid-build, refused
+four overlapping retries while the detached worker owned the host lease, and
+resumed the original scene. It performed one build and two sequential CUDA
+shards (694 summed seconds at four samples per pixel). The six mask chunks
+used 1,638 summed worker seconds; packing and validation took 22 seconds.
+The recovered 163 MB package decoded to 169 frames at 1280×720 and 24 fps;
+all 111 measurable overlays matched. This verifies fixed-host recovery and
+single-GPU execution, not local multi-GPU throughput.
+
 On the separate 16-sample retiming smoke, the
 [retimed RGB holdout](../lbmca/synth/doorway_rgb_reference_s819204_retimed720.json)
 at frame 39 covered 100% of the traced opening with no measured spill beyond
 five pixels. All 111 measurable overlay frames matched their binary masks.
 Joining the five orbit ranges and four transit ranges reproduced all 169
 decoded RGB frames, every pose/intrinsic row, and every mask exactly.
+
+On the furnished turn showcase, eight A10 shards rendered the 508-frame
+tour at 16 samples per pixel. The shards used 2,666 summed GPU-worker
+seconds; the slowest shard took 350 seconds. This is measured across eight
+Modal GPU workers, not eight cards attached to one machine.
 
 The 180-frame, 16-sample, five-room smoke without actors used four A10 shards:
 1,023 summed GPU worker seconds, with a slowest shard of 261 seconds. The
@@ -287,6 +316,15 @@ A separate 296-frame controlled rig diagnostic verified a 175.4° stepped return
 at frames 164–209 and an onward step-turn at frames 164–176, with roughly
 4 mm p95 stance-foot drift in each. Both 720p streams decoded. This verifies
 motion and a flush doorway in a controlled scene, not placement yield.
+
+The new furnished showcase (geometry seed `819204`, cast seed `411321437`)
+includes a randomly sampled Mixamo Peasant Man. None of the six casts cleared
+the visible 150° return gate, so the showcase uses the 40.7° onward turn.
+It spans frames 273–285 inclusive (11.333 s from the start of the tour);
+the exact-frame excerpt is `[235, 326)`, with the turn starting 1.583 s into
+it. Across the accepted actor's motion bake, evaluated stance-foot drift was
+3.89 mm p95 and 5.30 mm max, with 0.688 m minimum obstacle clearance and a
+maximum yaw step of 4.69° per frame.
 
 An 84-frame native excerpt from furnished seed 819204 showed the accepted
 onward motion alongside the flush doorway overlay. Source frames 327–349 are

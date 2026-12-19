@@ -401,6 +401,8 @@ def run_house_tour_pilot(
     camera_speed_scale: float | None = None,
 ) -> dict:
     """Try seeds until one completes build (+ Mixamo) + shard-render + pack."""
+    if not 1 <= mask_workers <= 16:
+        raise ValueError("standalone pilot mask concurrency must be in [1, 16]")
     if with_mixamos and not (asset_catalog and mixamo_pool):
         raise ValueError("Actor tours need --asset-catalog and --mixamo-pool; see docs/house_tour_dataset.md")
     base_frames = frames

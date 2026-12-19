@@ -107,6 +107,7 @@ class LocalStages:
             process = subprocess.Popen(
                 [sys.executable, "-m", "lbmca.synth.house_tour_local", str(spec)],
                 env=env, stdout=log, stderr=subprocess.STDOUT, pass_fds=(self.lease,),
+                cwd=self.runtime["checkout_root"],
                 start_new_session=True,
             )
         self.live[ticket] = (process, cpus, gpus)

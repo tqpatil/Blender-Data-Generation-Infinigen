@@ -158,7 +158,7 @@ def _batch_from_args(args: argparse.Namespace, out_dir: Path) -> dict:
         if previous and batch != previous:
             raise ValueError("configuration differs from this output directory's batch.json; choose a new --out-dir")
         if args.download_only_seed is not None:
-            if args.partition_index is not None or args.submit_partitions is not None:
+            if args.all_partitions or args.partition_index is not None or args.submit_partitions is not None:
                 raise ValueError("--download-only-seed selects its partition automatically")
             item_for_seed(batch, args.download_only_seed)
         else:

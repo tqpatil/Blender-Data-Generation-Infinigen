@@ -535,6 +535,11 @@ def _blender_fixture(bpy):
     print("BLENDER FIXTURE PASSED", counts, flush_counts, flush=True)
 
 
+def _peak_rss_kib():
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak // 1024 if sys.platform == "darwin" else peak
+
+
 def main(argv=None):
     import bpy
     from PIL import Image
@@ -652,7 +657,7 @@ def main(argv=None):
                 print("MASK_PROGRESS", i + 1, stop, casts, round(time.monotonic() - started, 2), flush=True)
         _write_json(path.with_suffix(".json"), {
             "start": args.start, "stop": stop, "seconds": time.monotonic() - started,
-            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "peak_rss_kib": _peak_rss_kib(),
             "casts": casts,
         })
         _write_chunk(path, data)
@@ -682,7 +687,7 @@ def main(argv=None):
     _write_json(args.out / "doorway_mask_runtime.json", {
         "chunks": stats, "mask_worker_seconds": sum(row["seconds"] for row in stats),
         "scene_ray_casts": sum(row["casts"] for row in stats),
-        "peak_rss_kib": max(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "peak_rss_kib": max(_peak_rss_kib(),
                             *(row["peak_rss_kib"] for row in stats)),
         "finalize_seconds": time.monotonic() - started,
     })
