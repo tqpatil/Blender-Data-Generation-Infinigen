@@ -282,8 +282,16 @@ decoded RGB frames, every pose/intrinsic row, and every mask exactly.
 
 On the furnished turn showcase, eight A10 shards rendered the 508-frame
 tour at 16 samples per pixel. The shards used 2,666 summed GPU-worker
-seconds; the slowest shard took 350 seconds. This is measured across eight
-Modal GPU workers, not eight cards attached to one machine.
+seconds; the slowest shard took 350 seconds (about 1.45 frames per second
+across the shard window, excluding startup). This is measured across eight
+Modal GPU workers, not eight cards attached to one machine. The Modal
+workspace reached its spend limit during mask generation; the finished RGB
+shards and calibration were recovered, and the same mask/pack code finished
+the package locally. A 30-frame block recomputed on the Mac was bit-identical
+to the original Modal masks. The 485 MB package used 3,879 summed mask-worker
+seconds across both machines; final packing and validation took 79 seconds on
+the Mac. Treat this mixed-host run as a cost breakdown, not a production
+wall-time benchmark.
 
 The 180-frame, 16-sample, five-room smoke without actors used four A10 shards:
 1,023 summed GPU worker seconds, with a slowest shard of 261 seconds. The
@@ -325,6 +333,12 @@ the exact-frame excerpt is `[235, 326)`, with the turn starting 1.583 s into
 it. Across the accepted actor's motion bake, evaluated stance-foot drift was
 3.89 mm p95 and 5.30 mm max, with 0.688 m minimum obstacle clearance and a
 maximum yaw step of 4.69° per frame.
+The [independent RGB trace](../lbmca/synth/doorway_rgb_reference_s819204_turn720.json)
+at frame 285 measured 99.80% opening coverage, 100% inside the five-pixel
+edge band, and no local spill past it. Both 508-frame videos and both 91-frame
+excerpts decoded at 1280×720 and 24 fps. All 344 measurable overlay frames
+matched the binary masks; the five orbit and four transit slices reassembled
+the decoded RGB, poses, intrinsics, and masks exactly.
 
 An 84-frame native excerpt from furnished seed 819204 showed the accepted
 onward motion alongside the flush doorway overlay. Source frames 327–349 are
