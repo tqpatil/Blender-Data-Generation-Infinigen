@@ -11,16 +11,21 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 BATCH_SCHEMA_VERSION = 1
-SCENE_SCHEMA_VERSION = 1
+SCENE_SCHEMA_VERSION = 2
 DATASET_PIPELINE_VERSION = "room-orbit-flush-v4"
 VOLUME_OUTPUT_ROOT = PurePosixPath("LBMCA/outputs/infinigen_house_tour")
 SCENE_MANIFEST = "scene_manifest.json"
+MASK_ARCHIVE_NAME = "doorway_masks.zip"
+LEGACY_MASK_NAME = "doorway_masks.pt"
+LEGACY_VIDEO_NAME = "video_doors.mp4"
 SCENE_ARTIFACTS = (
     "video.mp4",
-    "video_doors.mp4",
-    "doorway_masks.pt",
+    MASK_ARCHIVE_NAME,
     "camera_segments.json",
     "camera_trajectory.npz",
+    "doorways.json",
+    "doorway_mask_meta.json",
+    "doorway_mask_runtime.json",
 )
 MAX_PARTITION_SIZE = 64
 MAX_PARTITIONS_PER_SUBMISSION = 8
@@ -254,8 +259,10 @@ def validate_scene_marker(
     pipeline_version: str = DATASET_PIPELINE_VERSION,
     camera_timing: dict | None = None,
 ) -> dict:
+    version = marker.get("schema_version")
+    if type(version) is not int or version not in (1, SCENE_SCHEMA_VERSION):
+        raise ValueError("scene completion marker has unsupported schema_version")
     expected = {
-        "schema_version": SCENE_SCHEMA_VERSION,
         "pipeline_version": pipeline_version,
         "run_id": run_id,
         "seed": seed,
@@ -268,11 +275,18 @@ def validate_scene_marker(
     for key, value in expected.items():
         if marker.get(key) != value:
             raise ValueError(f"scene completion marker has wrong {key}")
-    if marker.get("ok") is not True or marker.get("overlay_ok") is not True:
-        raise ValueError("scene completion marker does not certify RGB and mask overlay")
+    if marker.get("ok") is not True:
+        raise ValueError("scene completion marker does not certify RGB and doorway masks")
     artifacts = marker.get("artifacts")
-    if not isinstance(artifacts, dict) or not set(SCENE_ARTIFACTS) <= artifacts.keys():
+    required = set(SCENE_ARTIFACTS)
+    if version == 1:
+        required = {"video.mp4", LEGACY_MASK_NAME, LEGACY_VIDEO_NAME, "camera_segments.json", "camera_trajectory.npz"}
+        if marker.get("overlay_ok") is not True:
+            raise ValueError("legacy scene completion marker does not certify its overlay")
+    if not isinstance(artifacts, dict) or not required <= artifacts.keys():
         raise ValueError("scene completion marker is missing required artifacts")
+    if version == SCENE_SCHEMA_VERSION and {LEGACY_VIDEO_NAME, LEGACY_MASK_NAME} & artifacts.keys():
+        raise ValueError("scene completion marker lists obsolete doorway artifacts")
     for name, entry in artifacts.items():
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name) or name == SCENE_MANIFEST:
             raise ValueError("scene completion marker contains an unsafe artifact name")

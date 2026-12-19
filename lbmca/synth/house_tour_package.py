@@ -11,11 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-
-PACKAGE_FILES = (
-    "video.mp4", "video_doors.mp4", "doorway_masks.pt", "camera_trajectory.npz",
-    "camera_segments.json", "doorways.json", "doorway_mask_meta.json", "doorway_mask_runtime.json",
-)
+from lbmca.synth.house_tour_batch import SCENE_ARTIFACTS as PACKAGE_FILES
 
 
 def atomic_json(path: Path, value) -> None:

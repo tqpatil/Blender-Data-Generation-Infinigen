@@ -18,7 +18,9 @@ from typing import Any
 
 import numpy as np
 
+from lbmca.synth.house_tour_batch import LEGACY_MASK_NAME, MASK_ARCHIVE_NAME
 from lbmca.synth.house_tour_camera_phases import SEGMENTS_NAME, load_camera_segments
+from lbmca.synth.house_tour_mask_archive import MaskArchive
 
 
 TRAJECTORY_NAME = "camera_trajectory.npz"
@@ -88,7 +90,7 @@ class CameraPhaseSlice:
     K: np.ndarray
     T: np.ndarray
     HW: np.ndarray
-    masks: Any  # CPU torch.uint8 tensor, memory-mapped view into the package
+    masks: Any  # CPU torch.uint8 tensor for just this phase
     _directory: Path
     _total_frames: int
     _fps: float
@@ -97,11 +99,11 @@ class CameraPhaseSlice:
     def frame_slice(self):
         return slice(self.phase["start_frame"] - 1, self.phase["stop_frame"] - 1)
 
-    def iter_rgb(self, *, overlay=False):
+    def iter_rgb(self):
         """Yield one decoded uint8 HWC frame per pose/mask row."""
         span = self.frame_slice
         yield from _iter_video(
-            self._directory / ("video_doors.mp4" if overlay else "video.mp4"),
+            self._directory / "video.mp4",
             start=span.start, stop=span.stop, total=self._total_frames,
             hw=tuple(self.HW[0]), fps=self._fps,
         )
@@ -111,8 +113,6 @@ class HouseTourReader:
     """Open a published dataset directory and select a phase by its ID."""
 
     def __init__(self, directory):
-        import torch
-
         self.directory = Path(directory)
         self.timeline = load_camera_segments(self.directory / SEGMENTS_NAME)
         with np.load(self.directory / TRAJECTORY_NAME, allow_pickle=False) as archive:
@@ -121,30 +121,63 @@ class HouseTourReader:
         n = self.timeline["frame_count"]
         if n != len(self.trajectory["frame_id"]):
             raise ValueError("Camera segments and trajectory have different frame counts")
-        self.masks = torch.load(
-            self.directory / "doorway_masks.pt", map_location="cpu", weights_only=True, mmap=True,
-        )
-        if (not isinstance(self.masks, torch.Tensor) or self.masks.dtype != torch.uint8
-                or tuple(self.masks.shape) != (n, *self.trajectory["HW"][0])):
-            raise ValueError("Doorway masks do not match the global camera dimensions or frame count")
+        self._mask_shape = (n, *self.trajectory["HW"][0])
+        archive = self.directory / MASK_ARCHIVE_NAME
+        self._archive = MaskArchive(archive, expected_shape=self._mask_shape) if archive.exists() else None
+        self._legacy_masks = None
+        if self._archive is None:
+            import torch
 
-    def iter_rgb(self, *, overlay=False):
+            self._legacy_masks = torch.load(
+                self.directory / LEGACY_MASK_NAME, map_location="cpu", weights_only=True, mmap=True,
+            )
+            if (not isinstance(self._legacy_masks, torch.Tensor) or self._legacy_masks.dtype != torch.uint8
+                    or tuple(self._legacy_masks.shape) != self._mask_shape):
+                raise ValueError("Doorway masks do not match the global camera dimensions or frame count")
+
+    def read_masks(self, start=0, stop=None):
+        """Return uint8 masks for a zero-based half-open range."""
+        stop = self._mask_shape[0] if stop is None else stop
+        if not 0 <= start <= stop <= self._mask_shape[0]:
+            raise ValueError("Invalid doorway mask frame range")
+        if self._archive is not None:
+            return self._archive.read(start, stop)
+        return self._legacy_masks[start:stop].numpy()
+
+    def iter_masks(self):
+        """Yield one binary uint8 mask at a time with bounded memory."""
+        if self._archive is not None:
+            for block in self._archive.iter_blocks():
+                yield from block
+        else:
+            yield from self._legacy_masks.numpy()
+
+    @property
+    def masks(self):
+        """Return the full torch.uint8 timeline; prefer slices for large tours."""
+        import torch
+
+        return self._legacy_masks if self._archive is None else torch.from_numpy(self.read_masks())
+
+    def iter_rgb(self):
         """Decode the complete original RGB timeline in presentation order."""
         n = self.timeline["frame_count"]
         yield from _iter_video(
-            self.directory / ("video_doors.mp4" if overlay else "video.mp4"),
+            self.directory / "video.mp4",
             start=0, stop=n, total=n, hw=tuple(self.trajectory["HW"][0]),
             fps=self.timeline.get("playback_fps", self.timeline["fps"]),
         )
 
     def read_phase(self, phase_id):
+        import torch
+
         phase = next((p for p in self.timeline["segments"] if p["phase_id"] == phase_id), None)
         if phase is None:
             raise KeyError(f"No camera phase {phase_id!r}")
         span = slice(phase["start_frame"] - 1, phase["stop_frame"] - 1)
         return CameraPhaseSlice(
             phase=dict(phase), **{k: v[span] for k, v in self.trajectory.items()},
-            masks=self.masks[span], _directory=self.directory,
+            masks=torch.from_numpy(self.read_masks(span.start, span.stop)), _directory=self.directory,
             _total_frames=self.timeline["frame_count"],
             _fps=self.timeline.get("playback_fps", self.timeline["fps"]),
         )
@@ -155,7 +188,6 @@ def main(argv=None):
     parser.add_argument("directory", type=Path, help="published scene dataset directory")
     parser.add_argument("--phase", required=True, help="phase_id in camera_segments.json")
     parser.add_argument("--out", required=True, type=Path, help="new directory for the extracted slice")
-    parser.add_argument("--overlay", action="store_true", help="decode video_doors.mp4 instead of video.mp4")
     args = parser.parse_args(argv)
     phase = HouseTourReader(args.directory).read_phase(args.phase)
     if args.out.exists():
@@ -168,7 +200,7 @@ def main(argv=None):
             stage / "rgb.npy", mode="w+", dtype=np.uint8,
             shape=(len(phase.frame_id), int(phase.HW[0, 0]), int(phase.HW[0, 1]), 3),
         )
-        for i, frame in enumerate(phase.iter_rgb(overlay=args.overlay)):
+        for i, frame in enumerate(phase.iter_rgb()):
             rgb[i] = frame
         rgb.flush()
         del rgb
