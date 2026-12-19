@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from lbmca.synth.house_tour_batch import (
-    SCENE_ARTIFACTS, atomic_json, file_sha256, item_identity, make_batch, partition_report_path,
+    SCENE_ARTIFACTS, atomic_json, file_sha256, item_identity, json_object, make_batch, partition_report_path,
     scene_expectation,
 )
 from lbmca.synth.house_tour_local import local_host_lock
@@ -122,3 +122,22 @@ def test_scratch_limit_protects_active_workspace_count(tmp_path):
     assert result["peak_reservations"]["active_scenes"] == 2
     expected = {"build": (4, 0), "render": (4, 1), "mask": (2, 0), "pack": (2, 0)}
     assert all((r.cpu, r.gpu) == expected[r.stage] for r in workers.requests)
+
+
+@pytest.mark.parametrize("old_report", [True, False])
+def test_budgeted_report_round_trips_through_the_verified_downloader(tmp_path, old_report):
+    from tools.generate_house_tour_dataset import _FolderVolume, _report_or_download, build_parser
+
+    batch = _batch(1)
+    work = tmp_path / "work"
+    assert _run(batch, [0], work, Workers(work, batch), 2)["ok"]
+    path = work / partition_report_path(batch, 0)
+    report = json_object(path)
+    assert report["items"]["0"]["volume_path"].endswith("/dataset")
+    if old_report:
+        report["items"]["0"].pop("volume_path")
+        atomic_json(path, report)
+    out = tmp_path / "verified"
+    args = build_parser().parse_args(["--out-dir", str(out), "--backend", "local", "--download-only"])
+    assert _report_or_download(_FolderVolume(work), batch, args, out) == 0
+    assert (out / "scenes/scene_00000000/scene_manifest.json").is_file()

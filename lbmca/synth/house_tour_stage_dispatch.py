@@ -11,8 +11,8 @@ import time
 from uuid import uuid4
 
 from .house_tour_batch import (
-    atomic_json, batch_key, file_sha256, item_identity, partition_bounds, partition_report,
-    partition_report_path, read_partition_report, scene_expectation, validate_scene_package,
+    VOLUME_OUTPUT_ROOT, atomic_json, batch_key, file_sha256, item_identity, partition_bounds, partition_report,
+    partition_report_path, read_partition_report, scene_expectation, scene_package_path, validate_scene_package,
 )
 from .house_tour_workflow import evaluate_item
 
@@ -109,6 +109,9 @@ def run_budgeted(batch, partitions, *, output_root, limits, controller, journal,
     def record(identity, stage_status):
         i = identity["item_index"]
         p = i // batch["partition_size"]
+        if stage_status["status"] == "succeeded":
+            path = scene_package_path(batch, identity, stage_status["chosen_seed"])
+            stage_status = {**stage_status, "volume_path": str(VOLUME_OUTPUT_ROOT / path)}
         partition_rows(p)[str(i)] = {**identity, **stage_status, "updated_at": time.time()}
         dirty.add(p)
 
@@ -121,8 +124,7 @@ def run_budgeted(batch, partitions, *, output_root, limits, controller, journal,
             dirty.clear()
 
     def destination(identity, seed):
-        dirname = f"s{seed}_r{config['room_count']}_f{frames}"
-        return root / "runs" / identity["run_id"] / dirname
+        return root / scene_package_path(batch, identity, seed).parent
 
     def recover(identity, seeds=None):
         for seed in identity["seed_candidates"] if seeds is None else seeds:

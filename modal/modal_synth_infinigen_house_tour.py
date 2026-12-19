@@ -346,15 +346,18 @@ def pack_house_tour_video(
     resolution: tuple[int, int] = (1280, 720),
     run_id: str = "",
     keep_intermediates: bool = False,
+    mask_workers: int = MASK_WORKERS_PER_SCENE,
 ) -> dict:
     """Legacy pilot wrapper; budgeted batches dispatch each mask stage directly."""
     _use_checkout()
     from lbmca.synth.house_tour_stages import finalize_package, prepare_mask_chunks
 
     runtime = _stage_runtime()
+    if not 1 <= mask_workers <= 16:
+        raise ValueError("standalone pilot mask concurrency must be in [1, 16]")
     chunks = prepare_mask_chunks(runtime, seed, room_count, frames, fps, shard_dirname, resolution, run_id)
-    for start in range(0, len(chunks), MASK_WORKERS_PER_SCENE):
-        jobs = [render_flush_mask_chunk.spawn(**chunk) for chunk in chunks[start:start + MASK_WORKERS_PER_SCENE]]
+    for start in range(0, len(chunks), mask_workers):
+        jobs = [render_flush_mask_chunk.spawn(**chunk) for chunk in chunks[start:start + mask_workers]]
         for job in jobs:
             job.get()
     return finalize_package(runtime, seed, room_count, frames, fps, shard_dirname, resolution,
@@ -394,6 +397,7 @@ def run_house_tour_pilot(
     mixamo_pool: str = "",
     asset_catalog: str = "",
     keep_intermediates: bool = False,
+    mask_workers: int = MASK_WORKERS_PER_SCENE,
     camera_speed_scale: float | None = None,
 ) -> dict:
     """Try seeds until one completes build (+ Mixamo) + shard-render + pack."""
@@ -436,7 +440,7 @@ def run_house_tour_pilot(
         shard_dirname = "shards_mixamo" if with_mixamos else "shards"
         if not inject_only and (scene_dir / "dataset/scene_manifest.json").is_file():
             saved = pack_house_tour_video.remote(
-                seed, room_count, frames, fps, shard_dirname, resolution, run_id, keep_intermediates,
+                seed, room_count, frames, fps, shard_dirname, resolution, run_id, keep_intermediates, mask_workers,
             )
             return {"ok": True, "pack": saved, "build": {"seed": seed, "reused": True},
                     "volume_path": str(scene_dir), "pipeline_version": PIPELINE_VERSION, "attempts": attempts}
@@ -626,6 +630,7 @@ def run_house_tour_pilot(
             packed = pack_house_tour_video.remote(
                 seed=seed, room_count=room_count, frames=frames, fps=fps, shard_dirname=shard_dirname,
                 resolution=resolution, run_id=run_id, keep_intermediates=keep_intermediates,
+                mask_workers=mask_workers,
             )
         except Exception as exc:
             attempts[-1]["pack_error"] = str(exc)
@@ -1145,6 +1150,10 @@ def main(
 
         if run_id or inject_only or reuse_existing_blend or reuse_existing_mixamo or keep_intermediates:
             raise ValueError("batch mode manages its own run IDs and validated stage reuse; inject-only is pilot-only")
+        if cpu_budget and not camera_speed_scale:
+            raise ValueError("legacy batches must resume with their original partition controller")
+        if camera_speed_scale and not cpu_budget:
+            cpu_budget = 36
         if not cpu_budget and not 1 <= submit_partitions <= MAX_PARTITIONS_PER_SUBMISSION:
             raise ValueError(f"--submit-partitions must be in [1, {MAX_PARTITIONS_PER_SUBMISSION}]")
         if not 1 <= partition_time_minutes <= 23 * 60 or not 1 <= scene_attempts <= 4:

@@ -27,6 +27,7 @@ from lbmca.synth.house_tour_batch import (  # noqa: E402
     MAX_PARTITIONS_PER_SUBMISSION,
     SCENE_MANIFEST,
     SEED_SPACE,
+    VOLUME_OUTPUT_ROOT,
     atomic_json,
     batch_key,
     item_for_seed,
@@ -39,6 +40,7 @@ from lbmca.synth.house_tour_batch import (  # noqa: E402
     partition_report_path,
     read_partition_report,
     scene_expectation,
+    scene_package_path,
     validate_scene_marker,
     validate_scene_package,
 )
@@ -46,7 +48,7 @@ from lbmca.synth.house_tour_timing import DEFAULT_CAMERA_SPEED_SCALE  # noqa: E4
 
 _MODAL_SCRIPT = _ROOT / "modal" / "modal_synth_infinigen_house_tour.py"
 _VOLUME_NAME = os.environ.get("HOUSE_TOUR_VOLUME", "temp-data-volume")
-_VOL_OUT_ROOT = PurePosixPath("LBMCA/outputs/infinigen_house_tour")
+_VOL_OUT_ROOT = VOLUME_OUTPUT_ROOT
 _SCENE_DEFAULTS = dict(
     room_count=5, frames=1440, fps=24, samples=256, shards=8, with_mixamos=True,
     require_walker=False, require_transitions=False, max_actors=36, max_per_room=6,
@@ -234,9 +236,7 @@ class _FolderVolume:
 
 
 def _scene_remote(batch: dict, identity: dict, seed: int) -> PurePosixPath:
-    config = batch["scene_config"]
-    return (_VOL_OUT_ROOT / "runs" / identity["run_id"]
-            / f"s{seed}_r{config['room_count']}_f{config['frames']}" / "dataset")
+    return _VOL_OUT_ROOT / scene_package_path(batch, identity, seed)
 
 
 def _transfer(volume, remote: PurePosixPath, local: Path) -> None:
@@ -335,7 +335,7 @@ def _report_or_download(volume, batch: dict, args: argparse.Namespace, out_dir: 
                     seed = row.get("chosen_seed")
                     if seed not in row["seed_candidates"]:
                         raise ValueError("completed item has no valid chosen seed")
-                    if row.get("volume_path") != str(_scene_remote(batch, row, seed)):
+                    if "volume_path" in row and row["volume_path"] != str(_scene_remote(batch, row, seed)):
                         raise ValueError("completed item has an inconsistent package path")
                     _download_scene(volume, batch, row, seed, out_dir)
                     downloaded += 1

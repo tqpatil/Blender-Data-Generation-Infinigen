@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 BATCH_SCHEMA_VERSION = 1
 SCENE_SCHEMA_VERSION = 1
 DATASET_PIPELINE_VERSION = "room-orbit-flush-v4"
+VOLUME_OUTPUT_ROOT = PurePosixPath("LBMCA/outputs/infinigen_house_tour")
 SCENE_MANIFEST = "scene_manifest.json"
 SCENE_ARTIFACTS = (
     "video.mp4",
@@ -194,6 +195,12 @@ def item_for_seed(batch: dict, seed: int) -> int:
 def partition_report_path(batch: dict, partition: int) -> PurePosixPath:
     partition_bounds(batch, partition)
     return PurePosixPath("batches", batch_key(batch), "partitions", f"p{partition:05d}.json")
+
+
+def scene_package_path(batch: dict, item: dict, seed: int) -> PurePosixPath:
+    config = batch["scene_config"]
+    return (PurePosixPath("runs", item["run_id"]) /
+            f"s{seed}_r{config['room_count']}_f{config['frames']}" / "dataset")
 
 
 def resumable_pilot_call(row: dict) -> str | None:

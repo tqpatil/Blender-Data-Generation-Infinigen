@@ -240,6 +240,22 @@ under its original seed, a changed budget on resume, overlapping host
 controllers, and a scratch cap. Those are admission tests, not measurements
 of real 8/16/20-GPU render throughput.
 
+The retimed 169-frame Modal smoke resumed after a controller time limit,
+rejected an overlapping submit, and finished with four CUDA shards and a
+peak reservation of 17 CPU slots. At four samples per pixel the shards used
+824 summed GPU-worker seconds (209 seconds for the slowest shard). The six
+mask chunks used 1,452 summed worker seconds, and publishing took 97 seconds
+including encoding and validation. The verified package was 163 MB. These
+are measurements on one five-room scene, not a forecast of the production
+sample or acceptance rate.
+
+On the separate 16-sample retiming smoke, the
+[retimed RGB holdout](../lbmca/synth/doorway_rgb_reference_s819204_retimed720.json)
+at frame 39 covered 100% of the traced opening with no measured spill beyond
+five pixels. All 111 measurable overlay frames matched their binary masks.
+Joining the five orbit ranges and four transit ranges reproduced all 169
+decoded RGB frames, every pose/intrinsic row, and every mask exactly.
+
 The 180-frame, 16-sample, five-room smoke without actors used four A10 shards:
 1,023 summed GPU worker seconds, with a slowest shard of 261 seconds. The
 173.1 MB package used 2,141 summed CPU mask-worker seconds and 1,018 seconds of
