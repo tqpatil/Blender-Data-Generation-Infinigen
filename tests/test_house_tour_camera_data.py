@@ -4,13 +4,15 @@ import subprocess
 import numpy as np
 import pytest
 
+from lbmca.synth.house_tour_batch import LEGACY_MASK_NAME, MASK_ARCHIVE_NAME
 from lbmca.synth.house_tour_camera_data import HouseTourReader, main, write_camera_trajectory
 from lbmca.synth.house_tour_camera_phases import SEGMENTS_FORMAT
+from lbmca.synth.house_tour_mask_archive import write_mask_archive
 from lbmca.synth.house_tour_package import render_shard_sequence
 
 
-@pytest.fixture
-def rendered_scene(tmp_path):
+@pytest.fixture(params=["archive", "legacy"])
+def rendered_scene(tmp_path, request):
     torch = pytest.importorskip("torch")
     ffmpeg = pytest.importorskip("imageio_ffmpeg")
     Image = pytest.importorskip("PIL.Image")
@@ -36,14 +38,17 @@ def rendered_scene(tmp_path):
     for i, rgb in enumerate(rgb_paths):
         np.testing.assert_array_equal(np.asarray(Image.open(rgb)), expected_rgb[i])
     write_camera_trajectory(tmp_path / "camera_trajectory.npz", frame_id=np.arange(1, count + 1), **camera)
-    torch.save(torch.from_numpy(expected_masks), tmp_path / "doorway_masks.pt")
-    for video, pixels in [("video.mp4", expected_rgb), ("video_doors.mp4", 255 - expected_rgb)]:
-        subprocess.run(
-            [ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-             "-s", f"{width}x{height}", "-framerate", "24", "-i", "pipe:0",
-             "-c:v", "libx264rgb", "-crf", "0", "-g", "12", "-bf", "3", str(tmp_path / video)],
-            input=pixels.tobytes(), check=True,
-        )
+    if request.param == "legacy":
+        torch.save(torch.from_numpy(expected_masks), tmp_path / LEGACY_MASK_NAME)
+    else:
+        write_mask_archive(tmp_path / MASK_ARCHIVE_NAME, (expected_masks[i:i + 5] for i in range(0, count, 5)),
+                           shape=expected_masks.shape, chunk_frames=5)
+    subprocess.run(
+        [ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{width}x{height}", "-framerate", "24", "-i", "pipe:0",
+         "-c:v", "libx264rgb", "-crf", "0", "-g", "12", "-bf", "3", str(tmp_path / "video.mp4")],
+        input=expected_rgb.tobytes(), check=True,
+    )
     phases = [
         {"phase_id": "phase-000", "kind": "orbit", "start_frame": 1, "stop_frame": 4,
          "orbit_end_frame_inclusive": 3},
@@ -65,7 +70,8 @@ def test_slices_reconstruct_frames_masks_poses_and_intrinsics(rendered_scene, tm
     assert middle.frame_slice == slice(3, 14)
     np.testing.assert_array_equal(middle.frame_id, np.arange(4, 15))
     np.testing.assert_array_equal(np.stack(list(reader.iter_rgb())), rgb)
-    np.testing.assert_array_equal(np.stack(list(middle.iter_rgb(overlay=True))), 255 - rgb[3:14])
+    np.testing.assert_array_equal(reader.read_masks(3, 14), masks[3:14])
+    np.testing.assert_array_equal(np.stack(list(reader.iter_masks())), masks)
     np.testing.assert_array_equal(np.concatenate([np.stack(list(p.iter_rgb())) for p in parts]), rgb)
     np.testing.assert_array_equal(np.concatenate([p.frame_id for p in parts]), np.arange(1, 18))
     np.testing.assert_array_equal(np.concatenate([p.masks.numpy() for p in parts]), masks)

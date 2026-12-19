@@ -8,15 +8,14 @@ import hashlib
 import json
 from pathlib import Path
 import resource
-import subprocess
 import sys
-import tempfile
 import time
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from lbmca.synth.house_tour_batch import LEGACY_MASK_NAME, MASK_ARCHIVE_NAME
 from lbmca.synth.house_tour_doorways import (
     APERTURE_DEPTH_EPS_M,
     DoorwayFaces,
@@ -24,8 +23,8 @@ from lbmca.synth.house_tour_doorways import (
     doorway_exit_distances,
     doorway_opening_distances,
     doorway_pixel_bounds,
-    save_doorway_masks_tensor,
 )
+from lbmca.synth.house_tour_mask_archive import MaskArchive, write_mask_archive
 
 
 def _bvh_objects(depsgraph, prefixes):
@@ -356,7 +355,12 @@ def _validate(args, bpy, scene, rgb, portals, masks, size, calibration):
             _check_render_calibration(camera, calibration, frame)
         expected = _reference_mask(camera, quads, args.mode)
         reference_masks.append(expected)
-        actual = produce_mask(camera, portals, args.mode) if masks is None else masks[frame - 1]
+        if masks is None:
+            actual = produce_mask(camera, portals, args.mode)
+        elif isinstance(masks, MaskArchive):
+            actual = masks.read(frame - 1, frame)[0].view(bool)
+        else:
+            actual = masks[frame - 1].view(bool)
         casts += camera.casts
         scores.append({"frame": frame, **compare_masks(actual, expected)})
         if baseline is not None:
@@ -402,52 +406,32 @@ def _validate(args, bpy, scene, rgb, portals, masks, size, calibration):
     return score
 
 
-def _finalize(args, rgb, size, masks, score, fits):
-    from PIL import Image
+def _export_masks(args, cache, chunks, shape):
+    stats = []
 
-    width, height = size
-    tmp = args.out / "video_doors.tmp.mp4"
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
-        "-video_size", f"{width}x{height}", "-framerate", str(args.fps), "-i", "pipe:0",
-        "-c:v", "libx264", "-threads", "2", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp),
-    ]
-    for directory in (args.mask_dir, args.overlay_dir):
-        if directory is not None:
-            directory.mkdir(parents=True, exist_ok=True)
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
-        for path, mask in zip(rgb, masks, strict=True):
-            with Image.open(path) as im:
-                overlay = _overlay(im.convert("RGB"), mask)
-            if args.mask_dir:
-                Image.fromarray(mask.astype(np.uint8) * 255).save(args.mask_dir / path.name)
-            if args.overlay_dir:
-                Image.fromarray(overlay).save(args.overlay_dir / path.name)
-            encoder.stdin.write(overlay.tobytes())
-        encoder.stdin.close()
-        if encoder.wait() != 0:
-            raise RuntimeError("Doorway overlay encoding failed")
-    tensor_tmp = args.out / "doorway_masks.tmp.pt"
-    tensor = save_doorway_masks_tensor(masks.view(np.uint8), tensor_tmp)
-    tensor_path = args.out / "doorway_masks.pt"
-    tensor_tmp.replace(tensor_path)
-    if tensor["backend"] == "torch":
-        import torch
+    def raw_blocks():
+        _, height, width = shape
+        for start, stop in chunks:
+            path = cache / f"{start:04d}-{stop:04d}.npy"
+            chunk = _load_chunk(path, (stop - start, height, width))
+            if chunk is None or not path.with_suffix(".json").is_file():
+                raise ValueError(f"Missing or invalid raw mask chunk: {path}")
+            stats.append(json.loads(path.with_suffix(".json").read_text()))
+            yield chunk
 
-        exported = torch.load(tensor_path, map_location="cpu", mmap=True, weights_only=True).numpy()
-        if exported.shape != masks.shape or exported.dtype != np.uint8 or exported.max(initial=0) > 1:
-            raise ValueError(f"Invalid exported mask tensor: {tensor_path}")
-        del exported
-    tensor["path"] = str(tensor_path)
-    tmp.replace(args.out / "video_doors.mp4")
-    if score is not None:
-        _write_json(args.out / "doorway_mask_score.json", score)
+    storage, nonempty = write_mask_archive(
+        args.out / MASK_ARCHIVE_NAME, raw_blocks(), shape=shape, chunk_frames=args.chunk_size,
+    )
+    return storage, nonempty, stats
+
+
+def _finalize(args, storage, nonempty, fits):
     _write_json(args.out / "doorway_mask_meta.json", {
         "ok": True, "mode": "flush_opening" if args.mode == "flush-opening" else "two_face_room_entry",
         "occlusion_aware": True, "camera_profile": args.camera_profile,
         "checked_exported_camera": args.calibration_shards is not None,
-        "portals": [asdict(p) for p in fits], "n_portals": len(fits), "n_frames": len(rgb),
-        "n_nonempty_masks": int(np.count_nonzero(masks.any(axis=(1, 2)))), "tensor": tensor,
+        "portals": [asdict(p) for p in fits], "n_portals": len(fits), "n_frames": storage["shape"][0],
+        "n_nonempty_masks": nonempty, "storage": storage,
     })
 
 
@@ -564,9 +548,6 @@ def main(argv=None):
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--stop", type=int)
     parser.add_argument("--chunk-size", type=int, default=90)
-    parser.add_argument("--fps", type=int, default=24)
-    parser.add_argument("--mask-dir", type=Path)
-    parser.add_argument("--overlay-dir", type=Path)
     args = parser.parse_args(argv)
     if args.fixture:
         _blender_fixture(bpy)
@@ -605,12 +586,15 @@ def main(argv=None):
             parser.error("--reference is required for tune and audit")
         export = None
         if args.action == "audit":
-            import torch
+            archive = args.out / MASK_ARCHIVE_NAME
+            if archive.is_file():
+                export = MaskArchive(archive, expected_shape=(len(rgb), height, width))
+            else:
+                import torch
 
-            export = torch.load(args.out / "doorway_masks.pt", map_location="cpu", weights_only=True).numpy()
-            if export.shape != (len(rgb), height, width) or export.dtype != np.uint8 or export.max() > 1:
-                raise ValueError("Invalid exported binary mask tensor")
-            export = export.astype(bool)
+                export = torch.load(args.out / LEGACY_MASK_NAME, map_location="cpu", weights_only=True).numpy()
+                if export.shape != (len(rgb), height, width) or export.dtype != np.uint8 or export.max() > 1:
+                    raise ValueError("Invalid exported binary mask tensor")
         score = _validate(args, bpy, scene, rgb, portals, export, (width, height), calibration)
         if not score["passed"]:
             raise SystemExit(f"Doorway {args.action} reference did not pass")
@@ -632,8 +616,8 @@ def main(argv=None):
     cache = args.out / f"raw-{signature}"
     cache.mkdir(exist_ok=True)
     step = args.chunk_size
-    if step <= 0:
-        raise ValueError("chunk-size must be positive")
+    if not 1 <= step <= 90:
+        raise ValueError("chunk-size must be in [1, 90]")
     chunks = [(i, min(len(rgb), i + step)) for i in range(0, len(rgb), step)]
     if args.action == "chunk":
         stop = args.stop if args.stop is not None else len(rgb)
@@ -664,26 +648,15 @@ def main(argv=None):
         print("CHUNK", args.start, stop, casts, time.monotonic() - started, flush=True)
         return
 
-    stats = []
-    # Avoid several private copies of a potentially multi-GB tensor. The
-    # temporary mapping can be reclaimed as file-backed pages under pressure.
-    with tempfile.TemporaryFile(dir=args.out) as storage:
-        data = np.memmap(storage, mode="w+", shape=(len(rgb), height, width), dtype=bool)
-        for start, stop in chunks:
-            path = cache / f"{start:04d}-{stop:04d}.npy"
-            chunk = _load_chunk(path, (stop - start, height, width))
-            if chunk is None or not path.with_suffix(".json").is_file():
-                raise ValueError(f"Missing or invalid raw mask chunk: {path}")
-            data[start:stop] = chunk
-            stats.append(json.loads(path.with_suffix(".json").read_text()))
-        data.flush()
-        score = None
-        if args.reference:
-            score = _validate(args, bpy, scene, rgb, portals, data, (width, height), calibration)
-            if not score["passed"]:
-                raise SystemExit("Doorway holdout reference did not pass")
-        _finalize(args, rgb, (width, height), data, score, fits)
-        del data
+    shape = (len(rgb), height, width)
+    storage, nonempty, stats = _export_masks(args, cache, chunks, shape)
+    if args.reference:
+        data = MaskArchive(args.out / MASK_ARCHIVE_NAME, expected_shape=shape)
+        score = _validate(args, bpy, scene, rgb, portals, data, (width, height), calibration)
+        if not score["passed"]:
+            raise SystemExit("Doorway holdout reference did not pass")
+        _write_json(args.out / "doorway_mask_score.json", score)
+    _finalize(args, storage, nonempty, fits)
     _write_json(args.out / "doorway_mask_runtime.json", {
         "chunks": stats, "mask_worker_seconds": sum(row["seconds"] for row in stats),
         "scene_ray_casts": sum(row["casts"] for row in stats),

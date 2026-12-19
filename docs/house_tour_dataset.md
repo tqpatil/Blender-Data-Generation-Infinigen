@@ -5,7 +5,7 @@ for all new datasets. It runs Infinigen `2.0.0a5` and the upstream `examples/hou
 at commit `53033dd55c7191cbc436be6ffbb63c026935a509`. Run these commands from the
 repository root. The [Inf1 commands](legacy_inf1.md) are for legacy jobs only.
 
-The production pipeline renders clean RGB and a flush-opening doorway overlay at **1280×720, 24 fps**. A pixel belongs to the overlay when its ray reaches the camera-facing doorway opening without a foreground obstruction. The far jamb does not shrink the opening. The masks use the camera calibration exported during the same Cycles run; saved-blend camera settings are not a substitute.
+The production pipeline renders clean RGB and aligned flush-opening doorway masks at **1280×720, 24 fps**. A pixel belongs to the mask when its ray reaches the camera-facing doorway opening without a foreground obstruction. The far jamb does not shrink the opening. The masks use the camera calibration exported during the same Cycles run; saved-blend camera settings are not a substitute.
 
 New batches play only the camera at **0.85×** by default. Give `--frames`
 the baseline count: 720 becomes 847 frames (35.29 s at 24 fps), using
@@ -240,8 +240,14 @@ a partial sweep, or a point fallback when furniture or clearance prevents an
 orbit. For coverage filtering, use each visit's `status` and
 `waypoint_coverage_deg` in `camera_segments.json`.
 
-- `video.mp4`: clean RGB; `video_doors.mp4`: same timeline with a cyan overlay.
-- `doorway_masks.pt`: PyTorch `uint8 [N,720,1280]` with values 0 or 1.
+- `video.mp4`: the full clean RGB timeline.
+- `doorway_masks.zip`: losslessly compressed binary masks. Each 30-frame block
+  packs eight pixels into a byte, then uses ZIP Deflate. The final block may
+  be shorter. `metadata.json` records the shape, format and block size; block
+  names are their zero-based starting frame (`00000000.bits`, etc.). Within a
+  block, frames and rows are in order; the leftmost pixel of each byte is its
+  least significant bit. The reader returns `uint8 [N,720,1280]`, values 0/1,
+  and decompresses only the blocks needed for a requested range.
 - `camera_trajectory.npz`: `frame_id[N]`, intrinsics `K[N,3,3]`, camera-to-world
   `T[N,4,4]`, and `HW[N,2]`. `T` uses OpenCV camera axes (right, down, forward)
   in the Blender world frame. Translation is in scene meters. `K` uses pixels.
@@ -270,21 +276,22 @@ python -m lbmca.synth.house_tour_camera_data runs/training-v1/scenes/scene_00000
   --phase phase-001 --out /tmp/house-tour-phase-001
 ```
 
-The slice reader requires NumPy, PyTorch, and `imageio-ffmpeg`. Add `--overlay`
-to extract the cyan-overlay frames. The extracted `camera_trajectory.npz`
-retains the original frame IDs. The source MP4s and source trajectory remain
-the way to consume the full, unsegmented tour (`HouseTourReader.iter_rgb()`
-streams that timeline in presentation order).
+The slice exporter requires NumPy, PyTorch, and `imageio-ffmpeg`. The extracted
+`camera_trajectory.npz` retains the original frame IDs. Use
+`HouseTourReader.iter_rgb()` and `iter_masks()` to stream the full timeline, or
+`read_masks(start, stop)` to read a zero-based, half-open mask range into NumPy.
+The source video, mask archive, and trajectory are the dataset; extracted
+slices are optional derived files. Previously published scenes remain
+readable without rewriting them. Finish in-flight scenes with their original
+code revision before updating workers, because mask checkpoints are
+revision-specific.
 
 Run `python tools/verify_house_tour_scene.py path/to/dataset --decode` to verify
-downloaded checksums, binary masks, and the two decoded timelines. The decode
-check compares each overlay to the tint predicted by its corresponding mask,
-allowing for codec noise and skipping apertures too small or too close to the
-tint color to measure reliably. On a matching seed and timeline,
+downloaded checksums, binary masks, and the decoded RGB timeline. On a matching seed and timeline,
 `--rgb-holdout path/to/traces.json` also applies
 the independent opening coverage/spill criteria.
 
-To cut both videos around a screened stepped turn without an approximate
+To cut RGB and the aligned masks around a screened stepped turn without an approximate
 keyframe seek, run `python tools/export_house_tour_turn.py path/to/dataset
 --out /tmp/turn`. The resulting `turn.json` records exact source frame/time
 bounds, the camera visibility estimate, signed turn angle and evaluated
@@ -293,10 +300,14 @@ treating the cut as a showcase.
 
 ## Capacity and failure recovery
 
-The masks alone are about **7.81 TB** for 10,000 tours with a 720-frame baseline
-retimed to 847 frames, before any storage-layer compression. Add both videos,
-sidecars, temporary render shards, Blender files, and mask checkpoints when
-budgeting storage. Final packages omit duplicate frame PNG trees. Production
+For 10,000 tours of 847 frames each, byte-per-pixel masks would take 7.81 TB.
+Bit-packing alone reduces that payload to about 0.98 TB before Deflate;
+the actual archive size depends on the masks. Two 508- and 528-frame samples
+produced 0.50 MB and 0.36 MB mask archives, verified pixel for pixel. Their
+complete packages were 9.04 MB and 9.78 MB with unchanged RGB. Measure
+manifest bytes on a representative pilot before sizing a full run. Budget
+separately for temporary render shards, Blender files, and mask checkpoints.
+Final packages contain no duplicate frame PNG trees. Production
 cleans scoped render shards and mask checkpoints after the package is committed;
 the acceptance pilot can retain them for diagnosis. For capacity beyond one
 volume, assign separate batch partitions and local output indexes to dedicated
@@ -321,15 +332,15 @@ submissions were refused while the detached worker held the host lock. It
 finished under a five-CPU/one-GPU budget: two serial CUDA shards used 694
 summed GPU-worker seconds at four samples per pixel, six mask chunks used
 1,638 summed worker seconds, and publishing took 22 seconds including
-encoding and validation. The verified 163 MB package decoded both streams
-and matched the masks on all 111 frames with measurable tint.
+encoding and validation. The verified package decoded 169 RGB frames at 720p
+with matching camera and mask timeline lengths.
 
 The retimed 169-frame Modal smoke resumed after a controller time limit,
 rejected an overlapping submit, and finished with four CUDA shards and a
 peak reservation of 17 CPU slots. At four samples per pixel the shards used
 824 summed GPU-worker seconds (209 seconds for the slowest shard). The six
 mask chunks used 1,452 summed worker seconds, and publishing took 97 seconds
-including encoding and validation. The verified package was 163 MB. These
+including encoding and validation. These
 are measurements on one five-room scene, not a forecast of the production
 sample or acceptance rate.
 
@@ -339,14 +350,14 @@ four overlapping retries while the detached worker owned the host lease, and
 resumed the original scene. It performed one build and two sequential CUDA
 shards (694 summed seconds at four samples per pixel). The six mask chunks
 used 1,638 summed worker seconds; packing and validation took 22 seconds.
-The recovered 163 MB package decoded to 169 frames at 1280×720 and 24 fps;
-all 111 measurable overlays matched. This verifies fixed-host recovery and
+The recovered package decoded to 169 frames at 1280×720 and 24 fps.
+This verifies fixed-host recovery and
 single-GPU execution, not local multi-GPU throughput.
 
 On the separate 16-sample retiming smoke, the
 [retimed RGB holdout](../lbmca/synth/doorway_rgb_reference_s819204_retimed720.json)
 at frame 39 covered 100% of the traced opening with no measured spill beyond
-five pixels. All 111 measurable overlay frames matched their binary masks.
+five pixels.
 Joining the five orbit ranges and four transit ranges reproduced all 169
 decoded RGB frames, every pose/intrinsic row, and every mask exactly.
 
@@ -358,14 +369,14 @@ Modal GPU workers, not eight cards attached to one machine. The Modal
 workspace reached its spend limit during mask generation; the finished RGB
 shards and calibration were recovered, and the same mask/pack code finished
 the package locally. A 30-frame block recomputed on the Mac was bit-identical
-to the original Modal masks. The 485 MB package used 3,879 summed mask-worker
+to the original Modal masks. The scene used 3,879 summed mask-worker
 seconds across both machines; final packing and validation took 79 seconds on
 the Mac. Treat this mixed-host run as a cost breakdown, not a production
 wall-time benchmark.
 
 The 180-frame, 16-sample, five-room smoke without actors used four A10 shards:
 1,023 summed GPU worker seconds, with a slowest shard of 261 seconds. The
-173.1 MB package used 2,141 summed CPU mask-worker seconds and 1,018 seconds of
+scene used 2,141 summed CPU mask-worker seconds and 1,018 seconds of
 pack wall time, excluding build, rendering, and download. The busiest
 30-frame chunk took 761 seconds, versus 171 seconds for the lightest.
 
@@ -375,16 +386,15 @@ Frames 39 and 148 covered 100% and 99.62% of the traced openings, respectively.
 Both covered 100% of the traced interior after excluding the five-pixel edge
 band and had zero measured spill past that band. The 720p holdout is distinct
 from the earlier 640×360 calibration reference. The downloaded export also
-passed checksum, decode, and timeline alignment checks; all 106 frames with
-a measurable tint matched their binary masks.
+passed checksum, decode, and timeline alignment checks.
 
 The interrupted no-actor pilot recovered both scenes (seeds 819990 and
 246743162) under their original IDs, on attempts 2 and 1 respectively. The
 second worker finished after a legacy controller timed out; resubmission
 reconciled its published package without launching another render. Both
 packages decoded to 144 frames at 1280×720 and 24 fps and matched their masks
-and pose timelines. Together they used 293.6 MB, with 890.6 and 601.6 seconds
-of pack wall time, respectively. The first scene used 1,460 summed CPU
+and pose timelines. Pack wall times were 890.6 and 601.6 seconds,
+respectively. The first scene used 1,460 summed CPU
 mask-worker seconds, and finalization peaked at about 4.0 GiB RSS, including
 the Blender scene and pack dependencies. This pilot used larger mask chunks
 than the current 30-frame setting; timing varies with visible aperture area
@@ -392,7 +402,7 @@ and scene geometry.
 
 A separate 296-frame controlled rig diagnostic verified a 175.4° stepped return
 at frames 164–209 and an onward step-turn at frames 164–176, with roughly
-4 mm p95 stance-foot drift in each. Both 720p streams decoded. This verifies
+4 mm p95 stance-foot drift in each. The 720p RGB stream decoded. This verifies
 motion and a flush doorway in a controlled scene, not placement yield.
 
 The new furnished showcase (geometry seed `819204`, cast seed `411321437`)
@@ -405,16 +415,15 @@ it. Across the accepted actor's motion bake, evaluated stance-foot drift was
 maximum yaw step of 4.69° per frame.
 The [independent RGB trace](../lbmca/synth/doorway_rgb_reference_s819204_turn720.json)
 at frame 285 measured 99.80% opening coverage, 100% inside the five-pixel
-edge band, and no local spill past it. Both 508-frame videos and both 91-frame
-excerpts decoded at 1280×720 and 24 fps. All 344 measurable overlay frames
-matched the binary masks; the five orbit and four transit slices reassembled
+edge band, and no local spill past it. The 508-frame RGB video and 91-frame
+excerpt decoded at 1280×720 and 24 fps. The five orbit and four transit slices reassembled
 the decoded RGB, poses, intrinsics, and masks exactly.
 
 An 84-frame native excerpt from furnished seed 819204 showed the accepted
-onward motion alongside the flush doorway overlay. Source frames 327–349 are
+onward motion. Source frames 327–349 are
 the translating emote, 350–358 the brake, 359–371 the 37.9° stepped turn, and
 372 onward the acceleration into walking. The evaluated stance-foot p95
-drift was 3.1 mm. Both clean and overlay videos decoded; every overlay frame
-was calibrated against its RGB frame. This excerpt is not a full package.
+drift was 3.1 mm. The RGB video decoded and the masks used the corresponding
+render calibration. This excerpt is not a full package.
 Use a representative actor-enabled pilot to measure yield and verify that
 both intents are visible before reserving resources for the full run.

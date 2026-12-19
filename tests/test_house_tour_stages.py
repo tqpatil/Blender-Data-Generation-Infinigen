@@ -1,12 +1,16 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from lbmca.synth import house_tour_stages as stages
+from lbmca.synth.blender_two_face_doorways import _export_masks, _finalize, _write_chunk
+from lbmca.synth.house_tour_batch import LEGACY_VIDEO_NAME, MASK_ARCHIVE_NAME, SCENE_SCHEMA_VERSION
 from lbmca.synth.house_tour_camera_phases import RRT_REVISION, SEGMENTS_FORMAT
+from lbmca.synth.house_tour_mask_archive import MaskArchive
 
 
 @pytest.fixture
@@ -146,23 +150,28 @@ def test_pack_dispatches_calibrated_chunks_and_reuses_published_scene(worker, mo
     runtime, events = worker
     out, options = _package_inputs(runtime)
     spans = []
+    masks = (np.arange(31 * 2 * 4).reshape(31, 2, 4) % 17 == 0)
 
     def run(cmd, log, *, env):
         assert Path(_arg(cmd, "--calibration-shards")) == out / "shards"
         assert env["OMP_NUM_THREADS"] == "2"
+        dest = Path(_arg(cmd, "--out"))
+        raw = dest / "raw"
         if "--action" not in cmd:
-            spans.append((int(_arg(cmd, "--start")), int(_arg(cmd, "--stop"))))
+            start, stop = int(_arg(cmd, "--start")), int(_arg(cmd, "--stop"))
+            spans.append((start, stop))
+            raw.mkdir(parents=True, exist_ok=True)
+            path = raw / f"{start:04d}-{stop:04d}.npy"
+            _write_chunk(path, masks[start:stop])
+            path.with_suffix(".json").write_text("{}")
         else:
             assert _arg(cmd, "--action") == "finalize"
             assert spans == [(0, 30), (30, 31)]
-            dest = Path(_arg(cmd, "--out"))
-            dest.mkdir()
-            for name in ("video_doors.mp4", "doorway_masks.pt", "doorway_mask_runtime.json"):
-                (dest / name).write_bytes(b"placeholder")
-            (dest / "doorway_mask_meta.json").write_text(json.dumps({
-                "mode": "flush_opening", "checked_exported_camera": True,
-                "tensor": {"shape": [31, 2, 4], "backend": "torch"},
-            }))
+            args = SimpleNamespace(out=dest, chunk_size=30, mode="flush-opening",
+                                   camera_profile="infinigen-cycles", calibration_shards=out / "shards")
+            storage, nonempty, _ = _export_masks(args, raw, spans, masks.shape)
+            _finalize(args, storage, nonempty, [])
+            (dest / "doorway_mask_runtime.json").write_text("{}")
         return 0, ""
 
     monkeypatch.setattr(stages, "_run", run)
@@ -173,6 +182,9 @@ def test_pack_dispatches_calibrated_chunks_and_reuses_published_scene(worker, mo
     stages.render_scene_mask_chunk(runtime, **options, start=second["start"], stop=second["stop"])
     meta = stages.finalize_package(runtime, **options)
     assert meta["ok"] and meta["n_frames"] == 31
+    assert meta["schema_version"] == SCENE_SCHEMA_VERSION
+    assert LEGACY_VIDEO_NAME not in meta["artifacts"] and not (out / "dataset" / LEGACY_VIDEO_NAME).exists()
+    np.testing.assert_array_equal(MaskArchive(out / "dataset" / MASK_ARCHIVE_NAME, expected_shape=masks.shape).read(), masks)
     assert not (out / "shards").exists()
     with np.load(out / "dataset/camera_trajectory.npz") as calibration:
         np.testing.assert_array_equal(calibration["frame_id"], np.arange(1, 32))

@@ -19,12 +19,14 @@ from typing import TypedDict
 import numpy as np
 
 from lbmca.synth.house_tour_batch import DATASET_PIPELINE_VERSION as PIPELINE_VERSION
+from lbmca.synth.house_tour_batch import MASK_ARCHIVE_NAME, SCENE_SCHEMA_VERSION, validate_scene_package
 from lbmca.synth.house_tour_camera_data import write_camera_trajectory
 from lbmca.synth.house_tour_camera_phases import (
     SEGMENTS_NAME,
     load_camera_segments,
     verify_rendered_camera_positions,
 )
+from lbmca.synth.house_tour_mask_archive import FORMAT as MASK_FORMAT, MaskArchive
 from lbmca.synth.house_tour_package import (
     PACKAGE_FILES,
     atomic_json,
@@ -808,7 +810,7 @@ class _PackagePaths:
         verify_rendered_camera_positions(json.loads(self.layout.read_text()), camera["T"])
         return phases, rgb, camera
 
-    def mask_command(self, runtime: StageRuntime, fps: int) -> list[str]:
+    def mask_command(self, runtime: StageRuntime) -> list[str]:
         # Skip bpy/procfunc teardown only after the doorway script returns
         # normally. The script still checks camera calibration on each frame.
         return [
@@ -821,12 +823,12 @@ class _PackagePaths:
             str(runtime.script("blender_two_face_doorways.py")), "--blend", str(self.blend),
             "--layout", str(self.layout), "--rgb-shards", str(self.raw_rgb), "--out", str(self.masks),
             "--calibration-shards", str(self.raw_rgb), "--mode", "flush-opening",
-            "--camera-profile", "infinigen-cycles", "--fps", str(fps), "--chunk-size", str(MASK_CHUNK_FRAMES),
+            "--camera-profile", "infinigen-cycles", "--chunk-size", str(MASK_CHUNK_FRAMES),
         ]
 
-    def mask_call(self, runtime: StageRuntime, fps: int, start: int, stop: int) -> MaskChunkCall:
+    def mask_call(self, runtime: StageRuntime, start: int, stop: int) -> MaskChunkCall:
         return {
-            "cmd": self.mask_command(runtime, fps), "start": start, "stop": stop,
+            "cmd": self.mask_command(runtime), "start": start, "stop": stop,
             "log_dir": str(self.out / "mask_logs"),
         }
 
@@ -835,13 +837,8 @@ def _published_package(
     dest: Path, *, seed: int, frames: int, fps: int, resolution: Sequence[int], run_id: str,
 ) -> dict | None:
     if (dest / "scene_manifest.json").is_file():
-        existing = json.loads((dest / "scene_manifest.json").read_text())
-        if (existing.get("pipeline_version") != PIPELINE_VERSION or existing.get("run_id") != run_id
-                or existing.get("seed") != seed or existing.get("n_frames") != frames
-                or existing.get("fps") != fps or existing.get("size") != list(resolution)
-                or not set(PACKAGE_FILES) <= existing.get("artifacts", {}).keys()
-                or package_inventory(dest, existing["artifacts"]) != existing["artifacts"]):
-            raise ValueError(f"Published package failed identity/integrity checks: {dest}")
+        existing = validate_scene_package(dest, run_id=run_id, seed=seed, frames=frames,
+                                          fps=fps, resolution=list(resolution), verify_hashes=True)
         return {**existing, "reused": True}
     if dest.exists():
         raise ValueError(f"Refusing to overwrite an existing package without a manifest: {dest}")
@@ -867,7 +864,7 @@ def prepare_mask_chunks(
     paths.validate_render(frames, resolution)
     # Each worker creates its checkpoint directories and reuses a complete
     # chunk only when it matches the exact camera/RGB provenance.
-    return [paths.mask_call(runtime, fps, start, min(start + MASK_CHUNK_FRAMES, frames))
+    return [paths.mask_call(runtime, start, min(start + MASK_CHUNK_FRAMES, frames))
             for start in range(0, frames, MASK_CHUNK_FRAMES)]
 
 
@@ -893,7 +890,7 @@ def render_scene_mask_chunk(
         # A resumed scheduler may reach this stage after publication/cleanup.
         _published_package(paths.dest, seed=seed, frames=frames, fps=fps, resolution=resolution, run_id=run_id)
         return
-    _render_mask_chunk(runtime, **paths.mask_call(runtime, fps, start, stop))
+    _render_mask_chunk(runtime, **paths.mask_call(runtime, start, stop))
 
 
 def finalize_package(
@@ -920,14 +917,16 @@ def finalize_package(
         (json.loads(path.read_text()) for path in paths.raw_rgb.glob("f*/shard_meta.json")),
         key=lambda worker: worker["frame_start"],
     )
-    rc, log = _run([*paths.mask_command(runtime, fps), "--action", "finalize"],
+    rc, log = _run([*paths.mask_command(runtime), "--action", "finalize"],
                    paths.out / "doorway_masks.log", env=_mask_env())
     if rc:
         raise RuntimeError(f"Doorway finalization failed ({rc}): {log[-2000:]}")
     annotate = json.loads((paths.masks / "doorway_mask_meta.json").read_text())
+    shape = [frames, *resolution[::-1]]
+    archive = MaskArchive(paths.masks / MASK_ARCHIVE_NAME, expected_shape=shape)
     if (annotate["mode"] != "flush_opening" or not annotate["checked_exported_camera"]
-            or annotate["tensor"]["shape"] != [frames, *resolution[::-1]]
-            or annotate["tensor"]["backend"] != "torch"):
+            or annotate["storage"] != {"shape": shape, "format": MASK_FORMAT,
+                                      "chunk_frames": archive.chunk_frames, "path": MASK_ARCHIVE_NAME}):
         raise ValueError("Invalid calibrated mask export")
     if any(segment.get("doorway_hops") for segment in phases["segments"]) and not annotate["n_nonempty_masks"]:
         raise ValueError("A doorway-crossing tour produced no visible doorway pixels")
@@ -940,12 +939,10 @@ def finalize_package(
     write_camera_trajectory(publish / "camera_trajectory.npz", frame_id=np.arange(1, frames + 1), **camera)
     atomic_json(publish / SEGMENTS_NAME, {**phases, "playback_fps": fps})
     shutil.copyfile(paths.layout, publish / "doorways.json")
-    for name in ("video_doors.mp4", "doorway_masks.pt", "doorway_mask_runtime.json"):
+    for name in (MASK_ARCHIVE_NAME, "doorway_mask_runtime.json"):
         (paths.masks / name).replace(publish / name)
-    annotate["tensor"]["path"] = "doorway_masks.pt"
     atomic_json(publish / "doorway_mask_meta.json", annotate)
-    for path in (publish / "video.mp4", publish / "video_doors.mp4"):
-        validate_video(path, frames, resolution, fps)
+    validate_video(publish / "video.mp4", frames, resolution, fps)
     optional = []
     for name in ("build_meta.json", "inject_meta.json", "asset_selection.json"):
         if (paths.out / name).is_file():
@@ -954,10 +951,10 @@ def finalize_package(
     artifacts = package_inventory(publish, (*PACKAGE_FILES, *optional))
     dest = paths.dest
     meta = {
-        "ok": True, "overlay_ok": True, "pipeline_version": PIPELINE_VERSION, "run_id": run_id,
-        "schema_version": 1, "seed": seed, "n_frames": frames, "size": list(resolution), "fps": fps,
-        "mp4": str(dest / "video.mp4"), "overlay_mp4": str(dest / "video_doors.mp4"),
-        "doorway_masks_pt": str(dest / "doorway_masks.pt"), "package": str(dest),
+        "ok": True, "pipeline_version": PIPELINE_VERSION, "run_id": run_id,
+        "schema_version": SCENE_SCHEMA_VERSION, "seed": seed, "n_frames": frames,
+        "size": list(resolution), "fps": fps,
+        "mp4": str(dest / "video.mp4"), "doorway_masks": str(dest / MASK_ARCHIVE_NAME), "package": str(dest),
         "bytes": sum(x["bytes"] for x in artifacts.values()), "artifacts": artifacts,
         "render_workers": [
             {key: worker[key] for key in ("frame_start", "frame_end", "elapsed_sec", "samples", "device") if key in worker}

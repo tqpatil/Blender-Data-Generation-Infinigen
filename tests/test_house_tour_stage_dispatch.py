@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from lbmca.synth.house_tour_batch import (
-    SCENE_ARTIFACTS, atomic_json, file_sha256, item_identity, json_object, make_batch, partition_report_path,
+    SCENE_ARTIFACTS, SCENE_SCHEMA_VERSION, atomic_json, file_sha256, item_identity, json_object, make_batch, partition_report_path,
     scene_expectation,
 )
 from lbmca.synth.house_tour_local import local_host_lock
@@ -62,7 +62,7 @@ class Workers:
             expect["n_frames"] = expect.pop("frames")
             expect["size"] = expect.pop("resolution")
             atomic_json(dst / "scene_manifest.json",
-                        {**expect, "schema_version": 1, "ok": True, "overlay_ok": True, "artifacts": artifacts})
+                        {**expect, "schema_version": SCENE_SCHEMA_VERSION, "ok": True, "artifacts": artifacts})
         return {"ok": True}
 
 

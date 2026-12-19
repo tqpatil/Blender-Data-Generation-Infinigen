@@ -8,8 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from lbmca.synth.house_tour_batch import (
+    LEGACY_MASK_NAME,
+    LEGACY_VIDEO_NAME,
+    MASK_ARCHIVE_NAME,
     SCENE_ARTIFACTS,
     SCENE_MANIFEST,
+    SCENE_SCHEMA_VERSION,
     atomic_json,
     batch_key,
     file_sha256,
@@ -32,20 +36,24 @@ def _batch(**kwargs):
     return make_batch(**{"name": "sample", "count": 10_000, "start_seed": 42, "with_mixamos": False, **kwargs})
 
 
-def _package(dest, batch, identity, seed):
+def _package(dest, batch, identity, seed, *, legacy=False):
     dest.mkdir(parents=True, exist_ok=True)
-    for name in SCENE_ARTIFACTS:
+    names = (set(SCENE_ARTIFACTS) - {MASK_ARCHIVE_NAME}) | {LEGACY_MASK_NAME, LEGACY_VIDEO_NAME} if legacy else SCENE_ARTIFACTS
+    for name in names:
         (dest / name).write_bytes(name.encode())
     marker = {
-        "schema_version": 1, "pipeline_version": batch["pipeline_version"], "seed": seed,
-        "ok": True, "overlay_ok": True, "run_id": identity["run_id"],
+        "schema_version": 1 if legacy else SCENE_SCHEMA_VERSION,
+        "pipeline_version": batch["pipeline_version"], "seed": seed,
+        "ok": True, "run_id": identity["run_id"],
         "n_frames": batch["scene_config"]["frames"], "fps": batch["scene_config"]["fps"],
         "size": batch["scene_config"]["resolution"],
         "artifacts": {
             name: {"bytes": (dest / name).stat().st_size, "sha256": file_sha256(dest / name)}
-            for name in SCENE_ARTIFACTS
+            for name in names
         },
     }
+    if legacy:
+        marker["overlay_ok"] = True
     atomic_json(dest / SCENE_MANIFEST, marker)
 
 
@@ -113,12 +121,13 @@ def test_partition_report_never_treats_failed_or_pending_as_complete(tmp_path):
         read_partition_report(tmp_path / "report", _batch(count=3, fps=30), 0)
 
 
-def test_marker_identity_and_checksums(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_marker_identity_and_checksums(tmp_path, legacy):
     batch = _batch(count=1)
     identity = item_identity(batch, 0)
     seed = identity["seed_candidates"][0]
     expected = scene_expectation(batch, identity, seed)
-    _package(tmp_path, batch, identity, seed)
+    _package(tmp_path, batch, identity, seed, legacy=legacy)
     validate_scene_package(tmp_path, verify_hashes=True, **expected)
     with pytest.raises(ValueError, match="wrong run_id"):
         validate_scene_package(tmp_path, **{**expected, "run_id": "unrelated"})
@@ -146,13 +155,14 @@ def test_download_does_not_publish_partial_package_and_repairs_bad_local_copy(tm
     local = tmp_path / "local"
     package = remote / cli._scene_remote(batch, identity, seed)
     _package(package, batch, identity, seed)
-    (package / "video_doors.mp4").unlink()
+    (package / MASK_ARCHIVE_NAME).unlink()
     with pytest.raises(FileNotFoundError):
         cli._download_scene(_FakeVolume(remote), batch, identity, seed, local)
     final = local / "scenes" / "scene_00000000"
     assert not final.exists()
     _package(package, batch, identity, seed)
     assert not cli._download_scene(_FakeVolume(remote), batch, identity, seed, local)["reused"]
+    assert not (final / LEGACY_VIDEO_NAME).exists()
     assert cli._download_scene(_FakeVolume(remote), batch, identity, seed, local)["reused"]
     (final / "video.mp4").write_bytes(b"x" * len("video.mp4"))
     assert not cli._download_scene(_FakeVolume(remote), batch, identity, seed, local)["reused"]
@@ -273,7 +283,7 @@ def test_controller_reattaches_interrupted_pilot_and_rechecks_prior_success(tmp_
     assert launches == ["fc-pilot-0"]
     state = read_partition_report(out / partition_report_path(batch, 0), batch, 0)
     assert state["items"]["0"]["chosen_seed"] == seed
-    (mount / cli._scene_remote(batch, identity, seed) / "doorway_masks.pt").unlink()
+    (mount / cli._scene_remote(batch, identity, seed) / MASK_ARCHIVE_NAME).unlink()
     calls[owner[0]] = SimpleNamespace(get=lambda **_: completed)
     owner[0] = "fc-controller-3"
     with pytest.warns(UserWarning, match="executing locally"):

@@ -10,6 +10,9 @@ import sys
 import imageio_ffmpeg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lbmca.synth.house_tour_batch import MASK_ARCHIVE_NAME
+from lbmca.synth.house_tour_camera_data import HouseTourReader
+from lbmca.synth.house_tour_mask_archive import write_mask_archive
 from lbmca.synth.house_tour_package import atomic_json, validate_video
 
 
@@ -37,16 +40,20 @@ def main(argv=None):
     if not start < stop:
         raise ValueError("Empty turn excerpt")
     args.out.mkdir(parents=True, exist_ok=True)
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    for source, output in (("video.mp4", "turn.mp4"), ("video_doors.mp4", "turn_doors.mp4")):
-        dest = args.out / output
-        subprocess.run(
-            [ffmpeg, "-y", "-loglevel", "error", "-i", str(args.dataset / source),
-             "-vf", f"trim=start_frame={start - 1}:end_frame={stop - 1},setpts=PTS-STARTPTS",
-             "-an", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-             "-movflags", "+faststart", str(dest)], check=True,
-        )
-        validate_video(dest, stop - start, tuple(marker["size"]), fps)
+    dest = args.out / "turn.mp4"
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(args.dataset / "video.mp4"),
+         "-vf", f"trim=start_frame={start - 1}:end_frame={stop - 1},setpts=PTS-STARTPTS",
+         "-an", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+         "-movflags", "+faststart", str(dest)], check=True,
+    )
+    validate_video(dest, stop - start, tuple(marker["size"]), fps)
+    reader = HouseTourReader(args.dataset)
+    chunk_frames = 30
+    blocks = (reader.read_masks(i, min(i + chunk_frames, stop - 1))
+              for i in range(start - 1, stop - 1, chunk_frames))
+    write_mask_archive(args.out / MASK_ARCHIVE_NAME, blocks, chunk_frames=chunk_frames,
+                       shape=(stop - start, *marker["size"][::-1]))
     metadata = {
         "seed": marker["seed"], "fps": fps, "size": marker["size"],
         "start_frame": start, "stop_frame": stop,
@@ -55,7 +62,7 @@ def main(argv=None):
         "selected_asset_ids": actor.get("selected_asset_ids"),
         "phase_visibility": actor["showcase_visibility"], "evaluated_stance": qa,
         "placement_validation": actor["validation"],
-        "notes": "Frame ranges are 1-based half-open. Visibility is screened; review both decoded excerpts.",
+        "notes": "Frame ranges are 1-based half-open. Row zero of the mask archive matches the first excerpt frame.",
     }
     atomic_json(args.out / "turn.json", metadata)
     print(json.dumps({k: metadata[k] for k in ("seed", "start_frame", "stop_frame", "gate")}))

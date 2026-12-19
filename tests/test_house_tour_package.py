@@ -7,7 +7,6 @@ from lbmca.synth.house_tour_package import (
     render_shard_sequence,
     validated_phases,
 )
-from tools.verify_house_tour_scene import overlay_residual
 
 
 def _shard(root, first, last):
@@ -68,15 +67,3 @@ def test_phase_timeline_cannot_have_overlaps_or_uncovered_frames():
     for broken in ([*phases[:1], {"start_frame": 4, "stop_frame": 8}], phases[:1]):
         with pytest.raises(ValueError):
             validated_phases({"segments": broken}, 7)
-
-
-def test_overlay_check_distinguishes_correct_tint_from_missing_or_shifted_mask():
-    rgb = np.full((128, 128, 3), 110, dtype=np.uint8)
-    mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
-    mask[8:120, 8:40] = 1
-    expected = np.where(mask[..., None], rgb * .62 + np.array([0, 220, 255]) * .38, rgb).astype(np.uint8)
-    noisy = np.clip(expected.astype(np.int16) + 2, 0, 255).astype(np.uint8)
-    assert overlay_residual(rgb, noisy, mask)[2] < .1
-    assert overlay_residual(rgb, rgb, mask)[2] == 1
-    assert overlay_residual(rgb, np.roll(expected, 48, axis=1), mask)[2] == 1
-    assert overlay_residual(rgb, rgb, np.zeros_like(mask))[2] is None

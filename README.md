@@ -32,8 +32,8 @@ The Inf1 entry point is retained for old jobs; its instructions are in the
 
 ## What each scene contains
 
-- Clean `video.mp4`, flush-opening `video_doors.mp4`, and aligned binary
-  `doorway_masks.pt`.
+- Clean `video.mp4` and aligned, losslessly compressed flush-opening
+  `doorway_masks.zip`.
 - `camera_trajectory.npz` with frame IDs, intrinsics, and camera-to-world poses.
 - `camera_segments.json` with exact room-orbit and transit frame ranges.
   The tour visits the largest connected room component; tight rooms can get a
