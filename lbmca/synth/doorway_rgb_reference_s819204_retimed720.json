@@ -1,0 +1,12 @@
+{
+  "seed": 819204,
+  "frame_count": 169,
+  "size": [1280, 720],
+  "tolerance_px": 5,
+  "min_core_coverage": 0.99,
+  "max_local_spill_rate": 0.01,
+  "annotation": "Measured on the clean Cycles RGB for the 144-to-169-frame retimed tour. Clockwise from the upper left: near wall face of the right-hand opening into the dark bathroom, without using the mask or exported geometry.",
+  "frames": {
+    "39": [[703, 240], [875, 205], [830, 585], [697, 498]]
+  }
+}

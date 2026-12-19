@@ -42,6 +42,7 @@ from lbmca.synth.house_tour_batch import (  # noqa: E402
     validate_scene_marker,
     validate_scene_package,
 )
+from lbmca.synth.house_tour_timing import DEFAULT_CAMERA_SPEED_SCALE  # noqa: E402
 
 _MODAL_SCRIPT = _ROOT / "modal" / "modal_synth_infinigen_house_tour.py"
 _VOLUME_NAME = os.environ.get("HOUSE_TOUR_VOLUME", "temp-data-volume")
@@ -65,6 +66,17 @@ def _lock(path: Path):
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", type=Path, required=True, help="Local dataset and pinned batch state")
+    ap.add_argument("--backend", choices=("modal", "local"),
+                    default=os.environ.get("HOUSE_TOUR_BACKEND", "modal"))
+    ap.add_argument("--cpu-budget", type=int, help="Total host CPU slots including one controller slot")
+    ap.add_argument("--gpu-budget", type=int, help="Total concurrent GPU renders; independent of shards per scene")
+    ap.add_argument("--max-active-scenes", type=int, default=32, help="Cap in-progress scene workspaces")
+    ap.add_argument("--scratch-budget-gib", type=float, default=256, help="Cap estimated scratch reserved by active scenes")
+    ap.add_argument("--min-free-gib", type=float, default=20, help="Free scratch space required to start a new scene")
+    ap.add_argument("--local-work-root", type=Path, help="Single-host workspace (defaults to --out-dir/.local-work)")
+    ap.add_argument("--examples-dir", type=Path, help="Local pinned Infinigen examples directory")
+    ap.add_argument("--local-asset-catalog", type=Path, help="Local mount override; SHA-256 must match the pinned catalog")
+    ap.add_argument("--local-mixamo-pool", type=Path, help="Local mount override for the checksummed Mixamo cache")
     ap.add_argument("--count", type=int, help="Total scenes in the batch (default: 1)")
     ap.add_argument("--start-seed", type=int, help="Positive base seed (0 or omitted: pick once and persist)")
     ap.add_argument("--batch-name", help="Batch label (default: --out-dir basename)")
@@ -72,10 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--partition-size", type=int, help="Items per partition (default: 16; max: 64)")
     ap.add_argument("--partition-index", type=int, help="First zero-based partition")
     ap.add_argument("--submit-partitions", type=int, help="Number of consecutive partitions (1–8)")
+    ap.add_argument("--all-partitions", action="store_true", help="Submit the whole budgeted batch to one controller")
     ap.add_argument("--partition-time-minutes", type=int, default=720, help="Controller budget (1–1380 minutes)")
     ap.add_argument("--scene-attempts", type=int, default=2, help="Pilot attempts per item per submission (1–4)")
     ap.add_argument("--room-count", type=int)
-    ap.add_argument("--frames", type=int, help="Default: 1440")
+    ap.add_argument("--frames", type=int, help="Baseline frame count before camera slowdown (default: 1440)")
+    ap.add_argument("--camera-speed-scale", type=float, help="Camera-only speed multiplier (new batches: 0.85)")
     ap.add_argument("--fps", type=int, help="Default: 24")
     ap.add_argument("--samples", type=int)
     ap.add_argument("--shards", type=int, help="Render shards per scene (1–8)")
@@ -116,6 +130,10 @@ def _batch_from_args(args: argparse.Namespace, out_dir: Path) -> dict:
         if seed is None:
             seed = secrets.randbelow(SEED_SPACE) + 1
         resolution = previous_scene.get("resolution", (1280, 720))
+        prior_timing = previous_scene.get("camera_timing", {})
+        speed_scale = args.camera_speed_scale
+        if speed_scale is None:
+            speed_scale = prior_timing.get("requested_speed_scale") if previous else DEFAULT_CAMERA_SPEED_SCALE
         batch = make_batch(
             name=args.batch_name if args.batch_name is not None else previous.get("name", out_dir.name),
             count=args.count if args.count is not None else previous.get("count", 1),
@@ -126,8 +144,12 @@ def _batch_from_args(args: argparse.Namespace, out_dir: Path) -> dict:
                 args.res_x if args.res_x is not None else resolution[0],
                 args.res_y if args.res_y is not None else resolution[1],
             ),
+            camera_speed_scale=speed_scale,
             **{
-                key: getattr(args, key) if getattr(args, key) is not None else previous_scene.get(key, default)
+                key: getattr(args, key) if getattr(args, key) is not None else (
+                    prior_timing.get("baseline_frames", previous_scene.get(key, default))
+                    if key == "frames" else previous_scene.get(key, default)
+                )
                 for key, default in _SCENE_DEFAULTS.items()
             },
         )
@@ -148,6 +170,12 @@ def _batch_from_args(args: argparse.Namespace, out_dir: Path) -> dict:
 def _selected_partitions(args: argparse.Namespace, batch: dict, *, submit: bool) -> range:
     first = args.partition_index if args.partition_index is not None else 0
     width = args.submit_partitions
+    if args.all_partitions:
+        if args.partition_index is not None or width is not None:
+            raise ValueError("--all-partitions cannot be combined with a partition selector")
+        if "camera_timing" not in batch["scene_config"] and args.backend == "modal" and submit:
+            raise ValueError("Legacy Modal batches use their original partition controller")
+        return range(partition_count(batch))
     if width is None:
         width = 1 if submit or args.partition_index is not None else partition_count(batch)
     elif not 1 <= width <= MAX_PARTITIONS_PER_SUBMISSION:
@@ -171,9 +199,18 @@ def _submit(batch: dict, args: argparse.Namespace, partitions: range) -> None:
            "--partition-time-minutes", str(args.partition_time_minutes),
            "--scene-attempts", str(args.scene_attempts),
            "--res-x", str(config["resolution"][0]), "--res-y", str(config["resolution"][1])]
+    if "camera_timing" in config:
+        cmd += ["--cpu-budget", str(args.cpu_budget or 36), "--gpu-budget", str(args.gpu_budget or 8),
+                "--max-active-scenes", str(args.max_active_scenes), "--min-free-gib", str(args.min_free_gib),
+                "--scratch-budget-gib", str(args.scratch_budget_gib)]
+    elif args.cpu_budget is not None or args.gpu_budget is not None:
+        raise ValueError("Legacy Modal batches must resume with their original partition controller")
     for key, value in config.items():
-        if key == "resolution" or value == "":
+        if key in {"resolution", "camera_timing"} or value == "":
             continue
+        if key == "frames" and (timing := config.get("camera_timing")):
+            value = timing["baseline_frames"]
+            cmd.extend(("--camera-speed-scale", str(timing["requested_speed_scale"])))
         flag = key.replace("_", "-")
         if isinstance(value, bool):
             cmd.append(f"--{flag}" if value else f"--no-{flag}")
@@ -182,6 +219,18 @@ def _submit(batch: dict, args: argparse.Namespace, partitions: range) -> None:
     print(json.dumps({"batch_key": batch_key(batch), "start_seed": batch["start_seed"],
                       "submitting_partitions": list(partitions)}), flush=True)
     subprocess.run(cmd, check=True, cwd=_ROOT, env=_modal_env())
+
+
+class _FolderVolume:
+    def __init__(self, base: Path):
+        self.base = base
+
+    def read_file_into_fileobj(self, name, stream):
+        import shutil
+
+        relative = PurePosixPath(name).relative_to(_VOL_OUT_ROOT)
+        with (self.base / relative).open("rb") as source:
+            shutil.copyfileobj(source, stream, length=1024 * 1024)
 
 
 def _scene_remote(batch: dict, identity: dict, seed: int) -> PurePosixPath:
@@ -323,11 +372,25 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir.resolve()
     if not 1 <= args.partition_time_minutes <= 23 * 60 or not 1 <= args.scene_attempts <= 4:
         parser.error("use 1–1380 partition minutes and 1–4 scene attempts")
+    if ((args.cpu_budget is not None and args.cpu_budget < 5)
+            or (args.gpu_budget is not None and args.gpu_budget < 1)
+            or args.max_active_scenes < 1 or not 0 <= args.min_free_gib < float("inf")
+            or not 0 < args.scratch_budget_gib < float("inf")):
+        parser.error("set at least 5 CPUs, one GPU, one active scene and a finite nonnegative scratch reserve")
     try:
         batch = _batch_from_args(args, out_dir)
         if args.plan:
             _show_plan(batch, _selected_partitions(args, batch, submit=True))
             return 0
+        if args.backend == "local":
+            base = (args.local_work_root or out_dir / ".local-work").resolve()
+            volume = _FolderVolume(base)
+            if args.status or args.download_only or args.download_only_seed is not None:
+                return _report_or_download(volume, batch, args, out_dir)
+            from lbmca.synth.house_tour_stage_dispatch import run_local
+
+            partitions = _selected_partitions(args, batch, submit=True)
+            return run_local(batch, partitions, base, _ROOT, args)
         if args.status or args.download_only or args.download_only_seed is not None:
             import modal
 
@@ -338,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[dataset] Modal volume error: {exc}", file=sys.stderr)
                 return 1
         _submit(batch, args, _selected_partitions(args, batch, submit=True))
-    except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"[dataset] {exc}", file=sys.stderr)
         return 1
     return 0

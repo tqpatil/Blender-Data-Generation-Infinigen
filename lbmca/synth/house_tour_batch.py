@@ -81,6 +81,7 @@ def make_batch(
     mixamo_pool: str = "",
     catalog_sha256: str = "",
     require_transitions: bool = False,
+    camera_speed_scale: float | None = None,
 ) -> dict:
     if not _BATCH_NAME.fullmatch(name):
         raise ValueError("batch name must be 1–63 letters, digits, underscores or hyphens, starting alphanumeric")
@@ -96,6 +97,8 @@ def make_batch(
         raise ValueError("production house tours require native 1280×720")
     if frames < 2 or min(room_count, fps, samples) < 1:
         raise ValueError("at least two frames and positive room count, FPS, and sample count are required")
+    if camera_speed_scale is not None and fps != 24:
+        raise ValueError("retimed production house tours require 24 fps to preserve native actor playback")
     if not 1 <= shards <= 8:
         raise ValueError("shards must be in [1, 8]")
     if min(max_actors, max_per_room, min_cam_dist, cam_speed_lo) < 0:
@@ -111,7 +114,7 @@ def make_batch(
     for path in (asset_catalog, mixamo_pool):
         if path and (not path.startswith("/") or ".." in PurePosixPath(path).parts or "\n" in path):
             raise ValueError("asset locations must be absolute mounted paths")
-    return {
+    result = {
         "schema_version": BATCH_SCHEMA_VERSION,
         "pipeline_version": DATASET_PIPELINE_VERSION,
         "name": name,
@@ -129,6 +132,12 @@ def make_batch(
             "catalog_sha256": catalog_sha256, "require_transitions": require_transitions,
         },
     }
+    if camera_speed_scale is not None:
+        from .house_tour_timing import camera_timing
+
+        timing = camera_timing(frames, camera_speed_scale)
+        result["scene_config"].update(frames=timing["output_frames"], camera_timing=timing)
+    return result
 
 
 def batch_key(batch: dict) -> str:
@@ -236,6 +245,7 @@ def read_partition_report(path: Path, batch: dict, partition: int) -> dict:
 def validate_scene_marker(
     marker: dict, *, run_id: str, seed: int, frames: int, fps: int, resolution: tuple[int, int] | list[int],
     pipeline_version: str = DATASET_PIPELINE_VERSION,
+    camera_timing: dict | None = None,
 ) -> dict:
     expected = {
         "schema_version": SCENE_SCHEMA_VERSION,
@@ -246,6 +256,8 @@ def validate_scene_marker(
         "fps": fps,
         "size": list(resolution),
     }
+    if camera_timing is not None:
+        expected["camera_timing"] = camera_timing
     for key, value in expected.items():
         if marker.get(key) != value:
             raise ValueError(f"scene completion marker has wrong {key}")
@@ -287,4 +299,5 @@ def scene_expectation(batch: dict, item: dict, seed: int) -> dict:
     return {
         "run_id": item["run_id"], "seed": seed, "frames": config["frames"],
         "fps": config["fps"], "resolution": config["resolution"], "pipeline_version": batch["pipeline_version"],
+        **({"camera_timing": config["camera_timing"]} if "camera_timing" in config else {}),
     }

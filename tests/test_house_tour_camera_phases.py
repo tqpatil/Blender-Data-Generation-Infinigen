@@ -14,6 +14,7 @@ from lbmca.synth.house_tour_camera_phases import (
     verify_baked_location,
     verify_rendered_camera_positions,
 )
+from lbmca.synth.house_tour_timing import camera_timing, retimed_frame
 
 
 def _orbit(visit_id, room_id, xyz):
@@ -160,3 +161,39 @@ def test_bpy_bake_keeps_exact_subframe_timing(tour, tmp_path):
     poses[2, 0, 3] += 0.08
     with pytest.raises(ValueError, match="disagree with the accepted RRT"):
         verify_rendered_camera_positions(json.loads(layout.read_text()), poses)
+
+    retimed_layout = tmp_path / "retimed.json"
+    retimed_blend = tmp_path / "slower.blend"
+    layout.write_text(json.dumps({**json.loads(layout.read_text()), "path_length_m": 42.0}))
+    main(["script.py", "--", "--blend", str(raw), "--out-blend", str(retimed_blend),
+          "--layout-json", str(layout), "--frames", "1", "17", "--segments-out", str(phases),
+          "--output-frames", "20", "--camera-speed-scale", "0.85", "--out-layout", str(retimed_layout)])
+    output = json.loads(retimed_layout.read_text())
+    slower = output["accepted_camera_rrt"]
+    assert slower["path_xyz"] == trace["path_xyz"]
+    assert slower["goal_path_indices"] == trace["goal_path_indices"]
+    assert load_camera_segments(phases, frame_count=20, fps=24)["camera_timing"] == camera_timing(17, .85)
+    bpy.ops.wm.open_mainfile(filepath=str(retimed_blend))
+    scene = bpy.context.scene
+    assert (scene.frame_end, scene.render.fps) == (20, 24)
+    verify_baked_location(scene.camera, slower, 20)
+    for frame, expected in enumerate(poses, 1):
+        mapped = retimed_frame(frame, 17, 20)
+        scene.frame_set(int(mapped), subframe=mapped % 1)
+        expected = np.array(expected)
+        expected[0, 3] -= 0.08 if frame == 3 else 0
+        np.testing.assert_allclose(np.array(scene.camera.matrix_world), expected, atol=2e-5, rtol=0)
+
+
+def test_slowdown_recomputes_phase_ownership_from_unrounded_anchors(tour):
+    trace, goals, visits = tour
+    assert camera_timing(720, .85)["output_frames"] == 847
+    assert camera_timing(720, 1)["output_frames"] == 720
+    slower = {**trace, "path_keyframes": [retimed_frame(f, 17, 20)
+                                         for f in trace["path_keyframes"]]}
+    phases = build_camera_phases(slower, goals, visits, frame_count=20, fps=24)["segments"]
+    assert [f for p in phases for f in range(p["start_frame"], p["stop_frame"])] == list(range(1, 21))
+    assert phases[0]["end_anchor"]["keyframe"] == 3.375
+    assert phases[0]["orbit_end_frame_inclusive"] == 3
+    assert phases[1]["start_frame"] == 4
+    assert phases[1]["doorway_hops"][0]["accepted_doorway_anchor"]["path_index"] == 3

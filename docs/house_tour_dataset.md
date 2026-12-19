@@ -2,6 +2,14 @@
 
 The production pipeline renders clean RGB and a flush-opening doorway overlay at **1280×720, 24 fps**. A pixel belongs to the overlay when its ray reaches the camera-facing doorway opening without a foreground obstruction. The far jamb does not shrink the opening. The masks use the camera calibration exported during the same Cycles run; saved-blend camera settings are not a substitute.
 
+New batches play only the camera at **0.85×** by default. Give `--frames`
+the baseline count: 720 becomes 847 frames (35.29 s at 24 fps), using
+`1 + round((baseline_frames - 1) / speed_scale)`. Use `--camera-speed-scale 1`
+for the original pace. The camera traverses the same spatial route with the
+same facing at corresponding fractional times. Actor animation is baked at
+its native speed against the new camera timeline; no video is stretched.
+Saved legacy batches still interpret `--frames` as the original output count.
+
 ## Setup
 
 - Install Python 3.11+, Modal, and FFmpeg/FFprobe. Authenticate Modal with `modal setup`. The Modal image installs the pinned Infinigen wheel and house-tour source revision declared in `modal/modal_synth_infinigen_house_tour.py`.
@@ -36,10 +44,16 @@ selection and its checksums are reused. The shared cache validates downloaded
 FBXs, locks concurrent requests for the same asset, and keys exports by upstream
 product, rig, export settings, and file checksum. Render workers only read it.
 
-A dry selection pass using an expanded catalog produced 128 distinct casts
-across 128 scene IDs (52 distinct skins and 99 stationary emotes sampled).
-Individual pairings recurred, and retries reproduced the same selection.
-These are sampled candidates, not a count of actors that passed placement.
+The token-backed `house-tour-scaled-v1` prep discovered 106 skin and 335 emote
+candidates. It pinned and validated 160 assets (144 downloads, 16 cache hits).
+The catalog file SHA-256 is
+`16b0972a8829aee12679de230dc794c7c2fd885d68810781c68e1e01162839c9`;
+the prepared copy is under `LBMCA/mixamo_assets/house-tour-scaled-v1/` in
+the `house-tour-pipeline-pilot` volume. A deterministic test sampled 128
+distinct casts for 128 scene IDs, including 52 skins, 99 stationary emotes,
+five translating emotes, two locomotion and two transition clips. Repeating the
+same scene IDs returned the same choices. These are candidate draws, not
+placements; use `inject_meta.json` for the actors that survived validation.
 
 ## Submit and resume
 
@@ -60,29 +74,58 @@ python tools/prepare_house_tour_assets.py --catalog /tmp/house-assets/catalog.js
   --all-assets \
   --cache-dir /tmp/house-assets/cache --local-dir models/mixamo/realistic
 modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/catalog.json LBMCA/mixamo_assets/training-v1/catalog.json
-modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/cache LBMCA/mixamo_assets/training-v1/
-python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0
+modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/cache/entries LBMCA/mixamo_assets/training-v1/cache/
+modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/cache/objects LBMCA/mixamo_assets/training-v1/cache/
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 \
+  --backend modal --cpu-budget 128 --gpu-budget 8 --max-active-scenes 24 --scratch-budget-gib 256
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --status
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
 ```
 
-For 10,000 scenes at 16 per partition, there are 625 partitions, indexed
-`0`–`624`. Start with partition `0` and verify its packages. Then submit
-bounded windows with `--partition-index START --submit-partitions N`;
-use the same flags with `--status` and `--download-only` to observe or retrieve
-each window. Resubmit an incomplete window with the same options and output
-directory; completed packages are reused. Start the next window only when the
-current window's resource use and yield are understood. For example, after
-the first partition passes:
+For 10,000 scenes at 16 per partition, there are 625 report partitions, indexed
+`0`–`624`. Start with partition `0` and verify its packages before launching the
+rest. Select `--all-partitions` for one budgeted controller over the whole batch,
+or `--partition-index START --submit-partitions N` for a window. Run the same
+command to resume, even if the previous controller exited at its time limit.
+Only one budget controller can own a Modal volume/batch at a time; resubmission
+reconciles journaled stage tickets and already published packages. Changing
+CPU/GPU limits does not change `batch.json`, scene IDs, or asset draws.
+`--shards` controls the actual RGB slices and *is* part of the batch.
 
 ```bash
-python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
-  --partition-index 1 --submit-partitions 4
-python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
-  --partition-index 1 --submit-partitions 4 --status
-python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
-  --partition-index 1 --submit-partitions 4 --download-only
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --all-partitions \
+  --backend modal --cpu-budget 128 --gpu-budget 16 --max-active-scenes 24 --scratch-budget-gib 256
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --status
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
 ```
+
+On **one Linux NVIDIA host**, install `infinigen==2.0.0a5` and its Blender
+Python dependencies in a Python 3.11 environment, along with PyTorch and FFmpeg.
+Clone Infinigen at `53033dd55c7191cbc436be6ffbb63c026935a509` and point
+`--examples-dir` at its `examples/` folder. Use a CUDA-compatible NVIDIA driver
+and local scratch storage. Pin the same `batch.json` for the same logical
+dataset on either backend. The local asset paths are mount overrides.
+
+```bash
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --all-partitions \
+  --backend local --cpu-budget 128 --gpu-budget 16 --local-work-root /scratch/house-tours \
+  --examples-dir /opt/infinigen/examples --local-asset-catalog /tmp/house-assets/catalog.json \
+  --local-mixamo-pool /tmp/house-assets/cache --max-active-scenes 24 --scratch-budget-gib 256
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --backend local \
+  --local-work-root /scratch/house-tours --partition-index 0 --download-only
+```
+
+The local controller reserves one CPU; generation, injection, and render
+workers reserve four each, and mask/pack workers reserve two each. Local
+workers get disjoint CPU affinity sets and each RGB shard gets one visible
+GPU. A host-wide lock for the rendering user prevents overlapping runs.
+After a local controller stops, wait for its detached workers to release
+the lock before running the same command again. Use the same `--local-work-root`
+on resume. Copy only complete, verified packages across backends; do not copy
+live tickets or assume that Blender/checkpoint intermediates are portable.
+The final packages already live under `<local-work-root>/runs/`; use that
+tree in place to avoid duplicating a dataset on local storage. `--download-only`
+materializes verified copies under your indexed `--out-dir/scenes/`.
 
 For a quick end-to-end smoke on an empty house:
 
@@ -102,12 +145,14 @@ occlusion, not a guarantee of render-time visibility. Motion accepted into a
 scene still has to pass evaluated foot, pose, and collision tests; unqualified
 clips are recorded, not silently counted as translating motion.
 
-The same batch config and partition index resume previously submitted work;
-do not rerun `--plan` in a different directory without pinning the same base
-seed and options. A submission supervises a bounded number of partitions
-(`--submit-partitions`, at most eight). Each partition handles one scene at a
-time, using up to `--shards` A10 render workers plus a bounded wave of CPU
-mask workers. Stage failures and pending items remain visible in status.
+Do not rerun `--plan` in a different directory without pinning the same base
+seed and options. At 128 CPUs, a build-only workload can admit 31 builds
+with room for the controller; with 16 RGB shards active, their 64 CPU slots
+are also charged. The global GPU budget is independent of shard count and
+provider capacity. CPU masks run in waves of at most four chunks per active
+scene. `--max-active-scenes`, `--scratch-budget-gib`, and `--min-free-gib`
+limit admission. The scratch reservation is an estimate, not a byte quota
+for an individual scene, and excludes final packages.
 For a small pilot, use `--batch-config runs/training-v1/batch.json --partition-index 0`
 in place of `--all-assets` to prepare just the selected partition. Prepare
 additional partitions before submitting them. Do not repoint an existing
@@ -130,6 +175,8 @@ marking a scene complete.
   are **1-based, half-open**. The frame at an exact exit anchor belongs to the
   incoming orbit; the next frame is transit. `orbit_end_frame_inclusive` is
   `stop_frame - 1`. Point-only visits are marked and have no orbit segment.
+- `camera_timing` in the manifest and phase metadata pins baseline/output
+  counts and requested/realized camera speed for retimed scenes.
 - `asset_selection.json` and `inject_meta.json` for actor scenes: sampled asset
   candidates, qualified/accepted actor motions, and clearance diagnostics.
 
@@ -162,10 +209,17 @@ tint color to measure reliably. On a matching seed and timeline,
 `--rgb-holdout path/to/traces.json` also applies
 the independent opening coverage/spill criteria.
 
+To cut both videos around a screened stepped turn without an approximate
+keyframe seek, run `python tools/export_house_tour_turn.py path/to/dataset
+--out /tmp/turn`. The resulting `turn.json` records exact source frame/time
+bounds, the camera visibility estimate, signed turn angle and evaluated
+foot-contact measurements. Inspect the decoded RGB feet and hips before
+treating the cut as a showcase.
+
 ## Capacity and failure recovery
 
-The masks alone are about **6.64 TB** for 10,000 × 720 frames, or **13.27 TB**
-for 1,440 frames, before any storage-layer compression. Add both videos,
+The masks alone are about **7.81 TB** for 10,000 tours with a 720-frame baseline
+retimed to 847 frames, before any storage-layer compression. Add both videos,
 sidecars, temporary render shards, Blender files, and mask checkpoints when
 budgeting storage. Final packages omit duplicate frame PNG trees. Production
 cleans scoped render shards and mask checkpoints after the package is committed;
@@ -179,6 +233,12 @@ chosen frame count and sample budget. GPU shards run concurrently, so sum GPU
 worker time for cost and use scene wall time and rejection/retry rate for
 throughput. A low-SPP smoke run establishes alignment and recovery, not
 production render quality or the cost of a 10,000-scene run.
+
+The dispatch integration tests exercise 128 CPU slots with 8, 16, and 20
+simulated GPUs, including a lost launch response, a preempted shard retried
+under its original seed, a changed budget on resume, overlapping host
+controllers, and a scratch cap. Those are admission tests, not measurements
+of real 8/16/20-GPU render throughput.
 
 The 180-frame, 16-sample, five-room smoke without actors used four A10 shards:
 1,023 summed GPU worker seconds, with a slowest shard of 261 seconds. The
