@@ -1,7 +1,14 @@
-# Mixamo assets (bring your own)
+# Mixamo assets for Infinigen 2 house tours
 
-Place character FBXs and locomotion/emote clips under `realistic/`.
+Use the [production asset preparation steps](../../docs/house_tour_dataset.md#pin-and-prepare-mixamo-assets).
+`tools/pin_house_tour_catalog.py` discovers and pins skin and action candidates;
+`tools/prepare_house_tour_assets.py` validates and caches their FBXs. Supply
+`MIXAMO_TOKEN` in the prep process environment for discovery and cache misses.
+Both backends share the catalog checksum and read the prepared cache without
+credentials. Scene seeds select skins and actions from the pinned catalog; the
+placement pass can reject a candidate for motion or room constraints.
 
-Download from Mixamo: FBX Binary, Without Skin, 30 fps.
-For locomotion (`Walking`, `Jogging`, `Running`): **uncheck In Place** (root motion).
-See `configs/mixamo_catalog.json` and the repo README.
+This directory is **not** the production cache. The older `realistic/` library
+can be supplied to prep with `--local-dir` to seed known assets. Only files that
+match the catalog's validation rules are reused. The manual FBX workflow and
+`configs/mixamo_catalog.json` belong to the [legacy Infinigen 1 pipeline](../../docs/legacy_inf1.md).

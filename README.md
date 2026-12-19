@@ -1,101 +1,46 @@
-# Blender Data Generation — Infinigen (Inf1)
+# Infinigen 2 house-tour dataset
 
-Focused **Inf1 whole-house** synthetic datagen on **Modal**: generate indoor blends, place Mixamo actors with **root-motion–matched** locomotion, plan collision-safe camera tours, render EEVEE/Cycles, log to **WandB**.
+Generate procedural furnished houses with Mixamo actors and calibrated **1280×720
+Cycles video at 24 fps**. The production pipeline pins `infinigen==2.0.0a5` and
+supports **Modal** or **one Linux NVIDIA host**. Use
+[`tools/generate_house_tour_dataset.py`](tools/generate_house_tour_dataset.py)
+for new datasets.
 
-## Quick start
+## Start here
 
-```bash
-# secrets (never commit)
-export WANDB_API_KEY=...   # optional
-modal secret create wandb WANDB_API_KEY=$WANDB_API_KEY   # once
+Follow the [production runbook](docs/house_tour_dataset.md) for setup, a
+one-scene smoke test, Mixamo asset preparation, and batch launch and resume.
+The [Mixamo asset guide](models/mixamo/README.md) explains the catalog and cache.
+The Inf1 entry point is retained for old jobs; its instructions are in the
+[legacy guide](docs/legacy_inf1.md).
 
-# Reuse an existing indoor blend (e.g. seed 530) and render
-modal run modal/modal_synth_inf1_house.py \
-  --seed 530 --no-with-terrain --skip-generate \
-  --frames 180 --res 512 --samples 16 --video-fps 15 \
-  --engine EEVEE --actor-locomotion auto --scene-tag rootmotion_v1
+## How a run works
 
-# Dual EEVEE → Cycles (sequential; warms planner cache)
-modal run modal/modal_synth_inf1_house.py \
-  --seed 530 --no-with-terrain --skip-generate \
-  --frames 180 --res 512 --samples 16 --video-fps 15 \
-  --dual-render --actor-locomotion auto
-```
+1. Prepare an immutable Mixamo catalog and checksummed FBX cache. The token is
+   used for discovery and cache misses during preparation. Render workers do
+   not need it.
+2. Pin `batch.json` with `--plan`, `--count`, and the catalog checksum. Scene
+   layouts, camera routes, and casts vary by seed and are reproducible. Skin and
+   action candidates can repeat, and placement checks can reject them; a
+   translating emote is not guaranteed by default. `--room-count` is a batch
+   setting, not a random range.
+3. Submit first with `--partition-index 0`, then scale with `--all-partitions`
+   after verifying a pilot. `--cpu-budget` and `--gpu-budget` bound parallel work
+   across scenes and render shards. Infinigen build and actor injection each
+   reserve four CPUs per active stage. Reuse the same batch and work paths to
+   resume. The runbook gives 10,000-scene commands and measured pilot results.
 
-## Scale API
+## What each scene contains
 
-Concurrency model (`configs/concurrency.json`): **4 CPU/scene**, **16 concurrent / 64-CPU instance**, multi-instance above 64; **1 job / GPU**.
+- Clean `video.mp4`, flush-opening `video_doors.mp4`, and aligned binary
+  `doorway_masks.pt`.
+- `camera_trajectory.npz` with frame IDs, intrinsics, and camera-to-world poses.
+- `camera_segments.json` with exact room-orbit and transit frame ranges.
+  The tour visits the largest connected room component; tight rooms can get a
+  partial orbit or a single viewpoint. Transit can pass through earlier rooms.
+- `scene_manifest.json` with artifact checksums and timing. For actor scenes,
+  `asset_selection.json` and `inject_meta.json` record sampled assets and
+  validated motion.
 
-```bash
-# Gen-only smoke: 32 scenes @ 128 CPUs → 2×16 workers
-modal run modal/modal_synth_inf1_house.py \
-  --num-scenes 32 --cpus 128 --base-seed 600 --max-rooms 4 \
-  --no-with-terrain --gen-only
-```
-
-## Mixamo library (actors)
-
-Batch-download (Bearer token — not Adobe password) via vendored [mixamo-downloader](third_party/mixamo-downloader):
-
-```bash
-# 1) Log into mixamo.com → DevTools Console → localStorage.access_token
-# 2) character_id from Network …/products/...?character_id=<uuid>
-cp configs/mixamo_auth.local.env.example configs/mixamo_auth.local.env   # gitignored
-# fill MIXAMO_TOKEN + MIXAMO_CHARACTER, then:
-python tools/mixamo_download.py --limit 20          # smoke
-python tools/mixamo_download.py                     # full dual download
-python tools/mixamo_download.py --gui               # Electron login helper
-python tools/mixamo_download.py --rebuild-catalog
-```
-
-Layout under `models/mixamo/realistic/`:
-
-- `loco_root/*.fbx` — locomotion with **root motion** (`inPlace=false`)
-- `emotes/*.fbx` — standing gestures **in place** (`inPlace=true`)
-- character skins `Aj.fbx` / `James.fbx` / …
-
-Catalog: [`configs/mixamo_catalog.json`](configs/mixamo_catalog.json). Measure hips travel:
-
-```bash
-blender -b -P tools/measure_mixamo_root_motion.py -- \
-  --fbx models/mixamo/realistic/Walking.fbx --clip-id walking --write-catalog
-```
-
-Validated house-tour actors keep one readable role: a smoothly looping standing
-emote, or a full-duration collision-validated walk. Root motion is keyed on a
-separate Empty, final NLA poses are grounded and checked frame-by-frame against
-the evaluated scene BVH, and unsafe walkers fall back to emoters. Frame-zero NLA
-starts at full influence, so actors never fade in from a T-pose.
-
-On `room-orbit-actor-distribution`, the camera still uses the obstacle-aware tour
-planner but inserts a per-room orbit (or longest safe arc) before each doorway
-handoff. Each visited room independently samples a uniform `0..6` actor quota;
-placement remains validation-limited and ranks candidates by camera-frustum
-visibility so actors stay on-screen as long as possible.
-
-### Resumable calibrated house-tour batches
-
-See the [720p house-tour dataset runbook](docs/house_tour_dataset.md) for per-scene
-Mixamo sampling and caching, bounded 10k submission and resume, flush-opening
-mask outputs, camera calibration, and frame-exact room-orbit/transit exports.
-
-**Speed priors (until measured):**
-
-| Gait | Prior m/s | Source |
-|------|-----------|--------|
-| Walking | 1.15–1.8 | [animsmith](https://github.com/mmannerm/animsmith/blob/main/examples/mixamo.animsmith.toml), [nanoMMO](https://nanommo.nenuadrian.com/ep007-characters/) |
-| Jogging | 2.8 | AssetLoom locomotion pack (reference) |
-| Running | 3.1 | nanoMMO Mixamo hip measure |
-
-`--actor-locomotion auto` randomly picks an on-disk locomotion FBX and uses its speed.
-
-## Layout
-
-- `modal/modal_synth_inf1_house.py` — generate / render / scale entrypoint
-- `lbmca/synth/` — tour planner, Mixamo place/bake, free-space ESDF (camera)
-- `configs/` — locomotion, Mixamo catalog, concurrency
-- `tools/measure_mixamo_root_motion.py` — hips speed measurement
-
-## WandB
-
-Project: `blender-infinigen-datagen`. Set `WANDB_API_KEY` in env or Modal secret `wandb`. Logging is a no-op when the key is absent.
+The camera defaults to **0.85×** its baseline speed; actor playback stays at
+native speed. At 24 fps, a 720-frame baseline yields 847 rendered frames.

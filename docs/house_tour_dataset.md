@@ -1,4 +1,9 @@
-# Calibrated house-tour dataset
+# Infinigen 2 house-tour production runbook
+
+Use [`tools/generate_house_tour_dataset.py`](../tools/generate_house_tour_dataset.py)
+for all new datasets. It runs Infinigen `2.0.0a5` and the upstream `examples/house_tour`
+at commit `53033dd55c7191cbc436be6ffbb63c026935a509`. Run these commands from the
+repository root. The [Inf1 commands](legacy_inf1.md) are for legacy jobs only.
 
 The production pipeline renders clean RGB and a flush-opening doorway overlay at **1280×720, 24 fps**. A pixel belongs to the overlay when its ray reaches the camera-facing doorway opening without a foreground obstruction. The far jamb does not shrink the opening. The masks use the camera calibration exported during the same Cycles run; saved-blend camera settings are not a substitute.
 
@@ -12,13 +17,29 @@ Saved legacy batches still interpret `--frames` as the original output count.
 
 ## Setup
 
-- Install Python 3.11+, Modal, and FFmpeg/FFprobe. Authenticate Modal with `modal setup`. The Modal image installs the pinned Infinigen wheel and house-tour source revision declared in `modal/modal_synth_infinigen_house_tour.py`.
+- On the machine submitting or inspecting jobs, install Python 3.11 and
+  `python -m pip install modal numpy pillow imageio-ffmpeg torch` in a virtual
+  environment. Use the appropriate PyTorch wheel for your platform. Install
+  `ffmpeg` and `ffprobe` on `PATH` for local packing and excerpt validation.
+- For Modal, authenticate with `modal setup`. Its image installs the pinned
+  Infinigen and Blender dependencies; the submit machine does not need Blender
+  or a GPU. For a fixed host, see [Linux NVIDIA setup](#single-host-launch-and-resume).
 - Use a dedicated Modal Volume for a new dataset. Export `HOUSE_TOUR_VOLUME` with the same value for submission, status, and download. Confirm GPU concurrency and persistent storage for your account before submitting multiple partitions.
 - Keep Mixamo credentials in the asset-prep process environment only; do not put them in the command line, repository, scene metadata, or render worker configuration. The pipeline can prepare missing FBXs after sampling; a warm cache does not require credentials.
 
 ```bash
 modal volume create my-house-tours
 export HOUSE_TOUR_VOLUME=my-house-tours
+```
+
+For a one-scene end-to-end Modal smoke without actors or a Mixamo token:
+
+```bash
+python tools/generate_house_tour_dataset.py --out-dir runs/empty-smoke \
+  --backend modal --cpu-budget 9 --gpu-budget 2 --count 1 --room-count 4 \
+  --frames 180 --samples 16 --shards 2 --no-mixamos
+python tools/generate_house_tour_dataset.py --out-dir runs/empty-smoke --download-only
+python tools/verify_house_tour_scene.py runs/empty-smoke/scenes/scene_00000000 --decode
 ```
 
 ## Pin and prepare Mixamo assets
@@ -30,10 +51,10 @@ catalog immutable after submission. Motion checks still reject incompatible
 rigs, ungrounded poses, and routes that cannot fit.
 
 ```bash
-# MIXAMO_TOKEN, if necessary, must already be in this process's environment.
+# Supply MIXAMO_TOKEN in this process's environment for discovery.
 python tools/pin_house_tour_catalog.py \
   --version training-v1 --out /tmp/house-assets/catalog.json \
-  --skins 48 --emotes 96
+  --skins 48 --emotes 96 --pages 5
 ```
 
 An immutable scene ID and the catalog fingerprint determine the random skin,
@@ -60,24 +81,40 @@ assets. Only one of the two translating actors passed the stricter showcase
 visibility gate. This is a bounded acceptance search, not an estimate of
 placement yield for the whole dataset.
 
-## Submit and resume
+## Plan the batch and prepare the cache
 
-Set `ASSETS` to the catalog/cache path inside the render container. First pin
-the batch configuration locally with `--plan`. For the full batch, warm the
-finite catalog once, then upload it once. `--local-dir` can bootstrap known,
-checksum-matching FBXs; add `--offline` to prohibit upstream requests.
+Set `ASSETS` to the catalog/cache path inside the Modal container. For a
+local-only run, use absolute local paths instead, or use the Linux mount
+overrides below with the same `batch.json`. `--plan` writes the batch without
+starting workers. `--room-count` is one value per batch; if you need a 2–8
+mixture, create separate batches with distinct output directories and allocate
+counts across them. `--local-dir` optionally bootstraps known, validated FBXs.
+Add `--offline` to asset prep to prohibit new downloads and check cache readiness.
 
 ```bash
 export ASSETS=/mnt/temp-data-volume/LBMCA/mixamo_assets/training-v1
 CATALOG_SHA=$(shasum -a 256 /tmp/house-assets/catalog.json | cut -d' ' -f1)
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
   --plan --count 10000 --start-seed 20261206 --partition-size 16 \
-  --frames 720 --samples 96 --shards 8 \
+  --room-count 5 --frames 720 --samples 96 --shards 8 \
   --asset-catalog "$ASSETS/catalog.json" --mixamo-pool "$ASSETS/cache" \
   --catalog-sha256 "$CATALOG_SHA"
 python tools/prepare_house_tour_assets.py --catalog /tmp/house-assets/catalog.json \
   --all-assets \
   --cache-dir /tmp/house-assets/cache --local-dir models/mixamo/realistic
+```
+
+Reducing `--count` in a separate output directory is useful for a smoke test.
+To prepare just the first partition of a pinned batch, replace `--all-assets`
+with `--batch-config runs/training-v1/batch.json --partition-index 0`. Prepare
+whatever partitions you intend to run. Do not repoint an existing batch to
+another catalog or overwrite a cached asset.
+
+## Modal launch and resume
+
+Upload the prepared cache once into the selected volume before submitting.
+
+```bash
 modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/catalog.json LBMCA/mixamo_assets/training-v1/catalog.json
 modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/cache/entries LBMCA/mixamo_assets/training-v1/cache/
 modal volume put "$HOUSE_TOUR_VOLUME" /tmp/house-assets/cache/objects LBMCA/mixamo_assets/training-v1/cache/
@@ -85,6 +122,7 @@ python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partiti
   --backend modal --cpu-budget 128 --gpu-budget 8 --max-active-scenes 24 --scratch-budget-gib 256
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --status
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
+python tools/verify_house_tour_scene.py runs/training-v1/scenes/scene_00000000 --decode
 ```
 
 For 10,000 scenes at 16 per partition, there are 625 report partitions, indexed
@@ -104,18 +142,28 @@ python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --status
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --partition-index 0 --download-only
 ```
 
+## Single-host launch and resume
+
 On **one Linux NVIDIA host**, install `infinigen==2.0.0a5` and its Blender
 Python dependencies in a Python 3.11 environment, along with PyTorch and FFmpeg.
 Clone Infinigen at `53033dd55c7191cbc436be6ffbb63c026935a509` and point
-`--examples-dir` at its `examples/` folder. Use a CUDA-compatible NVIDIA driver
-and local scratch storage. Pin the same `batch.json` for the same logical
-dataset on either backend. The local asset paths are mount overrides.
+`--examples-dir` at its `examples/` folder. Use a CUDA-compatible NVIDIA driver,
+check that `nvidia-smi -L` sees the allocated GPUs, and use local scratch storage.
+Pin the same `batch.json` for the same logical dataset on either backend.
+The local asset paths below override the Modal mount paths from that batch.
+Set `--partition-index 0` instead of `--all-partitions` for the first pilot.
 
 ```bash
+python -m pip install 'infinigen==2.0.0a5'
+git clone https://github.com/princeton-vl/infinigen.git /opt/infinigen
+git -C /opt/infinigen checkout 53033dd55c7191cbc436be6ffbb63c026935a509
+
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --all-partitions \
   --backend local --cpu-budget 128 --gpu-budget 16 --local-work-root /scratch/house-tours \
   --examples-dir /opt/infinigen/examples --local-asset-catalog /tmp/house-assets/catalog.json \
   --local-mixamo-pool /tmp/house-assets/cache --max-active-scenes 24 --scratch-budget-gib 256
+python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --backend local \
+  --local-work-root /scratch/house-tours --status
 python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 --backend local \
   --local-work-root /scratch/house-tours --partition-index 0 --download-only
 ```
@@ -132,17 +180,13 @@ The final packages already live under `<local-work-root>/runs/`; use that
 tree in place to avoid duplicating a dataset on local storage. `--download-only`
 materializes verified copies under your indexed `--out-dir/scenes/`.
 
-For a quick end-to-end smoke on an empty house:
-
-```bash
-python tools/generate_house_tour_dataset.py --out-dir runs/empty-smoke \
-  --count 1 --room-count 4 --frames 180 --samples 33 --shards 4 --no-mixamos
-```
+## Actor acceptance and resource limits
 
 For an actor smoke, use `--count 1` with the prepared cache and a distinct
-output directory. Add `--require-transitions` if you want to reject scenes
-that do not show both a translating emote with a return and one that walks
-onward. This mode searches for visible joins and requires at least eight
+output directory. Skin/action draws are reproducible; an individual asset can
+repeat and a sampled actor may not survive placement. Add `--require-transitions`
+to reject scenes that do not show both a translating emote with a return and
+one that walks onward. This mode searches for visible joins and requires at least eight
 camera-visible frames of the emote and eight of its join for each intent
 in the placement validation. Review the rendered actor in the final video:
 the placement visibility estimate is based on the camera frustum and static
@@ -157,11 +201,9 @@ are also charged. The global GPU budget is independent of shard count and
 provider capacity. CPU masks run in waves of at most four chunks per active
 scene. `--max-active-scenes`, `--scratch-budget-gib`, and `--min-free-gib`
 limit admission. The scratch reservation is an estimate, not a byte quota
-for an individual scene, and excludes final packages.
-For a small pilot, use `--batch-config runs/training-v1/batch.json --partition-index 0`
-in place of `--all-assets` to prepare just the selected partition. Prepare
-additional partitions before submitting them. Do not repoint an existing
-batch to another catalog or overwrite an asset blob.
+for an individual scene, and excludes final packages. Admission uses at least
+five CPU slots and one GPU slot. A scene that exhausts its attempts is reported
+as failed; `--count` is the number of requested dataset items.
 
 ## Package and camera phases
 
@@ -169,6 +211,12 @@ Each scene is published as one `dataset/` directory, with `scene_manifest.json`
 written at publication. The manifest includes artifact sizes, SHA-256 checksums,
 and production configuration identity. Downloads verify the manifest before
 marking a scene complete.
+
+The camera schedules one visit to each room in the largest connected component,
+with transit through intermediate rooms as needed. A visit can be a full orbit,
+a partial sweep, or a point fallback when furniture or clearance prevents an
+orbit. For coverage filtering, use each visit's `status` and
+`waypoint_coverage_deg` in `camera_segments.json`.
 
 - `video.mp4`: clean RGB; `video_doors.mp4`: same timeline with a cyan overlay.
 - `doorway_masks.pt`: PyTorch `uint8 [N,720,1280]` with values 0 or 1.
