@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the finite asset union for planned scene IDs before render submission."""
+"""Warm the full pinned asset cache or the union of draws for planned scenes."""
 
 import argparse
 from dataclasses import replace
@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lbmca.synth.house_tour_batch import SEEDS_PER_ITEM, file_sha256, item_identity, json_object, partition_bounds
 from lbmca.synth.mixamo_assets import (
-    DEFAULT_CATALOG, AssetError, SelectionResolutionError, load_catalog, prepare_catalog, select_scene,
+    DEFAULT_CATALOG, LIBRARY_MOTION, AssetError, SelectionResolutionError, load_catalog, prepare_catalog, select_scene,
 )
 
 if __package__:
@@ -45,11 +45,12 @@ class _PrepFetcher:
 
 def _scene_asset_union(catalog, pairs, actors):
     seen = set()
+    selectable = sum(a.role != LIBRARY_MOTION for a in catalog.assets.values())
     for run, seed in pairs:
         selection = select_scene(catalog, f"{run}/{seed}", seed, max(actors, 1))
         for actor in selection["actors"]:
             seen.update(actor["assets"].values())
-        if len(seen) == len(catalog.assets):
+        if len(seen) == selectable:
             break
     return {aid: catalog.assets[aid] for aid in sorted(seen)}
 
@@ -60,6 +61,8 @@ def main(argv=None):
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--local-dir", type=Path)
     parser.add_argument("--offline", action="store_true", help="Never fetch from Mixamo")
+    parser.add_argument("--progress-every", type=int, default=0,
+                        help="Print cache warmup progress on stderr every N assets (0: quiet)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--all-assets", action="store_true", help="Warm every asset in this catalog once")
     mode.add_argument("--batch-config", type=Path, help="Canonical batch JSON from the dataset CLI")
@@ -68,6 +71,8 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, action="append", default=[])
     parser.add_argument("--actors", type=int, default=18)
     args = parser.parse_args(argv)
+    if args.progress_every < 0:
+        parser.error("--progress-every must be nonnegative")
     if args.all_assets:
         if args.partition_index or args.seed:
             parser.error("--all-assets does not take a seed or partition")
@@ -109,8 +114,15 @@ def main(argv=None):
         # Selections already enforce roles/compatibility. The cache only needs the
         # selected entries, once each, including assets for any fallback seed.
         fetcher = None if args.offline else _PrepFetcher(args.cache_dir)
+
+        def progress(done, total, stats, failures):
+            if done % args.progress_every == 0 or done == total:
+                print(f"Mixamo {done}/{total}: {stats['downloaded']} downloaded, {stats['hits']} cached, "
+                      f"{stats['bootstrapped']} bootstrapped, {failures} unresolved", file=sys.stderr, flush=True)
+
         stats = prepare_catalog(replace(catalog, assets=assets), args.cache_dir,
-                                local_dir=args.local_dir, fetcher=fetcher)
+                                local_dir=args.local_dir, fetcher=fetcher,
+                                progress=progress if args.progress_every else None)
     except SelectionResolutionError as exc:
         failures = dict(exc.failures)
         auth_error = fetcher.auth_error if fetcher else None

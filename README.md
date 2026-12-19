@@ -16,9 +16,9 @@ The Inf1 entry point is retained for old jobs; its instructions are in the
 
 ## How a run works
 
-1. Prepare an immutable Mixamo catalog and checksummed FBX cache. The token is
-   used for discovery and cache misses during preparation. Render workers do
-   not need it.
+1. Prepare an immutable Mixamo catalog and checksummed FBX cache. Use
+   `--full-library` for discovery and `--all-assets` for upfront downloads.
+   The token is used only during preparation; render workers do not need it.
 2. Pin `batch.json` with `--plan`, `--count`, and the catalog checksum. Scene
    layouts, camera routes, and casts vary by seed and are reproducible. Skin and
    action candidates can repeat, and placement checks can reject them; a

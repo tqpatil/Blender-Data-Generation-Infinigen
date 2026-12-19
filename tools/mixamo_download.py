@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -138,6 +139,36 @@ class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def normalized_motion_hash(gms: dict) -> dict:
+    if not isinstance(gms, dict) or not gms.get("model-id"):
+        raise AssetError("Mixamo motion has no exportable gms_hash")
+    try:
+        params = gms.get("params", [])
+        if not isinstance(params, str):
+            params = ",".join(format(float(row[1]), ".12g") for row in params)
+    except (TypeError, ValueError, IndexError, KeyError):
+        raise AssetError("unsupported Mixamo motion parameters") from None
+    return {**gms, "params": params}
+
+
+def pack_member_key(gms: dict) -> str:
+    """Pin upstream animation settings independently of member order and display names."""
+    data = normalized_motion_hash(gms)
+    data.pop("inplace", None)
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def pack_members(product: dict) -> list:
+    details = product.get("details")
+    if isinstance(details, dict):
+        motions = details.get("motions")
+        if isinstance(motions, list) and motions and all(isinstance(m, dict) for m in motions):
+            return motions
+        if not motions and details.get("gms_hash"):
+            return [{"name": product.get("name"), "gms_hash": details["gms_hash"]}]
+    raise AssetError("Mixamo pack has no exportable motion details")
+
+
 class MixamoFetcher:
     """Fetch one pinned skin or motion on a cache miss, reading auth only then."""
 
@@ -206,22 +237,29 @@ class MixamoFetcher:
         if export.get("skin") is not False or type(export.get("in_place")) is not bool:
             raise AssetError("catalog must pin motion-only export and root-motion mode")
         query = urllib.parse.urlencode({"similar": 0, "character_id": cid})
-        product = self._json(token, f"products/{validate_product_id(asset.upstream_id)}?{query}")
-        if product.get("id", asset.upstream_id) != asset.upstream_id or product.get("type", "Motion") != "Motion":
-            raise AssetError("Mixamo did not return the pinned individual motion")
-        details = product.get("details")
-        gms = details.get("gms_hash") if isinstance(details, dict) else None
-        if not isinstance(gms, dict) or not gms.get("model-id"):
-            raise AssetError("Mixamo motion has no exportable gms_hash")
-        try:
-            params = gms.get("params", [])
-            if not isinstance(params, str):
-                params = ",".join(format(float(row[1]), ".12g") for row in params)
-        except (TypeError, ValueError, IndexError, KeyError):
-            raise AssetError("unsupported Mixamo motion parameters") from None
+        upstream = validate_product_id(asset.upstream_id)
+        product = self._json(token, f"products/{upstream}?{query}")
+        if product.get("id", upstream) != upstream:
+            raise AssetError("Mixamo did not return the pinned product")
+        if "pack_member" in export:
+            if product.get("type", "MotionPack") != "MotionPack":
+                raise AssetError("Mixamo did not return the pinned motion pack")
+            for member in pack_members(product):
+                if pack_member_key(member.get("gms_hash")) == export["pack_member"]:
+                    gms = normalized_motion_hash(member["gms_hash"])
+                    break
+            else:
+                raise AssetError("pinned Mixamo pack member is no longer available")
+            name = asset.name
+        else:
+            if product.get("type", "Motion") != "Motion":
+                raise AssetError("Mixamo did not return the pinned individual motion")
+            details = product.get("details")
+            gms = normalized_motion_hash(details.get("gms_hash") if isinstance(details, dict) else None)
+            name = product.get("name") or asset.name
         return cid, {
-            "character_id": cid, "product_name": product.get("name") or asset.name,
-            "type": "Motion", "gms_hash": [{**gms, "params": params, "inplace": export["in_place"]}],
+            "character_id": cid, "product_name": name,
+            "type": "Motion", "gms_hash": [{**gms, "inplace": export["in_place"]}],
             "preferences": {"format": fmt, "skin": "false", "fps": str(export["fps"]),
                             "reducekf": str(export["reducekf"])},
         }

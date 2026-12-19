@@ -12,12 +12,14 @@ from uuid import UUID
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from lbmca.synth.house_tour_batch import file_sha256, item_identity, make_batch
 from lbmca.synth.mixamo_assets import (
     DEFAULT_CATALOG,
+    LIBRARY_MOTION,
     LOCOMOTION,
     SKIN,
     STATIONARY_EMOTE,
@@ -31,7 +33,7 @@ from lbmca.synth.mixamo_assets import (
     substitute_asset,
 )
 from tools import pin_house_tour_catalog as pin, prepare_house_tour_assets as prep
-from tools.mixamo_download import MixamoFetcher, main as download_main
+from tools.mixamo_download import MixamoFetcher, main as download_main, pack_member_key
 
 
 _CHARACTER_ID = "00000000-0000-0000-0000-000000000001"
@@ -255,6 +257,23 @@ class _Response(io.BytesIO):
 
 
 class MixamoTransportTests(_CatalogFixture):
+    def test_pinned_pack_member_is_not_replaced_when_upstream_changes(self):
+        clip = self.catalog().assets["test-motion"]
+        gms = {"model-id": "old", "params": []}
+        clip = replace(clip, export={**clip.export, "pack_member": pack_member_key(gms)})
+
+        def opener(request, *, timeout):
+            self.assertEqual(request.get_method(), "GET")
+            return _Response(json.dumps({"type": "MotionPack", "details": {
+                "motions": [{"name": "Same name", "gms_hash": {**gms, "model-id": "new"}}],
+            }}).encode())
+
+        fetcher = MixamoFetcher(self.cache, opener=opener)
+        with patch.dict(os.environ, {"MIXAMO_TOKEN": "fixture"}), self.assertRaisesRegex(
+            AssetError, "pack member is no longer available"
+        ):
+            fetcher(clip, self.root / "no-export.fbx")
+
     def test_upstream_skin_and_motion_and_transient_get(self):
         catalog = self.catalog()
         selection = select_scene(catalog, "upstream", 1, 1)
@@ -344,6 +363,105 @@ class HouseTourAssetCliTests(_CatalogFixture):
                 status = exc.code
         self.assertNotIn(self.TOKEN, stdout.getvalue() + stderr.getvalue())
         return status, json.loads(stdout.getvalue()) if stdout.getvalue() else None, stderr.getvalue()
+
+    def test_full_library_traverses_pages_expands_packs_and_warms_all_roles(self):
+        requests, exports, pages = [], [], []
+        pack_first, pack_second = (str(UUID(int=n)) for n in (600, 601))
+
+        def row(kind, n, name):
+            return {"type": kind, "id": str(UUID(int=n)), "name": name}
+
+        def gms(name):
+            return {"model-id": name, "params": [["speed", 0.5]], "inplace": True}
+
+        def upstream(request, *, timeout):
+            url = urlsplit(request.full_url)
+            requests.append(url.path)
+            if url.hostname == "assets.example.invalid":
+                self.assertIsNone(request.get_header("Authorization"))
+                return _Response(_fbx(SKIN if exports[-1]["type"] == "Character" else LIBRARY_MOTION))
+            self.assertEqual(request.get_header("Authorization"), f"Bearer {self.TOKEN}")
+            if url.path.endswith("/products"):
+                query = parse_qs(url.query, keep_blank_values=True)
+                self.assertEqual(query["query"], [""])
+                page = int(query["page"][0])
+                kind = query["type"][0]
+                pages.append((kind, page))
+                if kind == "Character":
+                    rows = [row(kind, 1, "Existing"), row(kind, 101, "New skin")] if page == 1 else []
+                    data = {"results": rows}  # Exercise the empty-page terminator.
+                else:
+                    self.assertEqual(kind, "Motion,MotionPack")
+                    rows = [row("Motion", 200 + page, "Standing Gesture" if page == 12 else f"Jump {page}")]
+                    if page == 1:
+                        rows += [row("MotionPack", 600, "First pack"), row("Motion", 4, "Existing emote")]
+                        rows[1]["motions"] = [{"name": "Already listed", "product_id": str(UUID(int=201))}]
+                    if page == 12:
+                        rows += [row("MotionPack", 601, "Second pack")]
+                    data = {"results": rows, "pagination": {"num_pages": 12}}
+            elif "/products/" in url.path:
+                aid = url.path.rsplit("/", 1)[-1]
+                member = {"name": "Flying Kick", "gms_hash": gms("unique-pack")}
+                if aid == pack_first:
+                    motions = [member, {"name": "Already listed", "gms_hash": gms("must-not-export")}]
+                    data = {"id": aid, "type": "MotionPack", "details": {"motions": motions}}
+                elif aid == pack_second:
+                    data = {"id": aid, "type": "MotionPack", "details": {"motions": [member]}}
+                else:
+                    data = {"id": aid, "type": "Motion", "details": {"gms_hash": gms(aid)}}
+            elif url.path.endswith("/animations/export"):
+                exports.append(json.loads(request.data))
+                data = {"uuid": _JOB_ID}
+            else:
+                self.assertTrue(url.path.endswith(f"/characters/{_JOB_ID}/monitor"))
+                data = {"status": "completed", "job_result": "https://assets.example.invalid/file.fbx"}
+            return _Response(json.dumps(data).encode())
+
+        def factory(cache_dir):
+            return MixamoFetcher(cache_dir, opener=upstream, sleep=lambda _: None)
+
+        args = [*self.pin_args[:6], "--full-library"]
+        warm = ["--catalog", str(self.output), "--cache-dir", str(self.cache), "--all-assets"]
+        with patch.object(pin, "MixamoFetcher", factory):
+            status, pinned, error = self.run_cli(pin.main, args)
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual((pinned["source_skins"], pinned["source_standalone_motions"], pinned["source_packs"]), (2, 13, 2))
+        self.assertEqual(pinned["added_pack_motions"], 1)
+        self.assertIn(("Motion,MotionPack", 12), pages)
+        self.assertNotIn(("Motion,MotionPack", 13), pages)
+        self.assertIn(("Character", 2), pages)
+        catalog = load_catalog(self.output)
+        archived = {a.id for a in catalog.assets.values() if a.role == LIBRARY_MOTION}
+        self.assertEqual(len(archived), 12)
+        self.assertTrue(all(not catalog.assets[a].export["in_place"] for a in archived))
+        for seed in range(10):
+            selection = select_scene(catalog, "full", seed, 3)
+            self.assertFalse(any(archived.intersection(a["assets"].values()) for a in selection["actors"]))
+        with patch.object(prep, "MixamoFetcher", factory):
+            status, stats, error = self.run_cli(prep.main, [*warm, "--progress-every", "10"])
+            self.assertEqual(status, 0)
+            self.assertIn(f"Mixamo {len(catalog.assets)}/{len(catalog.assets)}", error)
+            self.assertEqual(stats["downloaded"], len(catalog.assets))
+            self.assertEqual(sum(p["product_name"] == "Flying Kick" for p in exports), 1)
+            self.assertFalse(any(p["gms_hash"] and p["gms_hash"][0]["model-id"] == "must-not-export"
+                                 for p in exports))
+            before = len(requests)
+            self.assertEqual(self.run_cli(prep.main, [*warm, "--offline"], auth=False)[1]["hits"], len(catalog.assets))
+            self.assertEqual(len(requests), before)
+
+    def test_full_library_does_not_publish_when_pagination_breaks(self):
+        args = [*self.pin_args[:6], "--full-library"]
+        product = {"type": "Character", "id": _CHARACTER_ID, "name": "Skin"}
+        for rows, reason in (([product], "repeated a library page"), ([], "empty page")):
+            with self.subTest(reason=reason), patch.object(pin, "MixamoFetcher") as factory:
+                factory.return_value._json.side_effect = [
+                    {"results": [product], "pagination": {"num_pages": 2}},
+                    {"results": rows, "pagination": {"num_pages": 2}},
+                ]
+                status, _, error = self.run_cli(pin.main, args)
+                self.assertEqual(status, 1)
+                self.assertIn(reason, error)
+                self.assertFalse(self.output.exists())
 
     def test_seeded_discovery_to_exact_partition_cache_and_offline_rerun(self):
         calls, sleeps, exports = [], [], []

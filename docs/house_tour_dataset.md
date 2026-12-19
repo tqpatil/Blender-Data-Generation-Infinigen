@@ -44,18 +44,32 @@ python tools/verify_house_tour_scene.py runs/empty-smoke/scenes/scene_00000000 -
 
 ## Pin and prepare Mixamo assets
 
-`lbmca/synth/mixamo_house_tour_catalog.json` is a small, pinned pilot catalog.
-For a larger dataset, discover more skin and stationary-emote candidates while
-retaining the curated locomotion and transition candidates. Keep the resulting
-catalog immutable after submission. Motion checks still reject incompatible
-rigs, ungrounded poses, and routes that cannot fit.
+`lbmca/synth/mixamo_house_tour_catalog.json` is the small, pinned base catalog.
+Use `--full-library` for a new snapshot of every skin, standalone action,
+and unique motion-pack member visible through the authenticated Mixamo
+product listings. Discovery walks all listing pages and follows pack
+members; it does not download the FBXs yet.
 
 ```bash
 # Supply MIXAMO_TOKEN in this process's environment for discovery.
 python tools/pin_house_tour_catalog.py \
-  --version training-v1 --out /tmp/house-assets/catalog.json \
-  --skins 48 --emotes 96 --pages 5
+  --full-library --version training-v1 --out /tmp/house-assets/catalog.json
 ```
+
+The `--all-assets` prep command below then downloads every missing FBX in
+that snapshot, including library-only actions. You can run it before creating
+any batch or setting up Modal. It uses a T-pose FBX per
+skin and one motion-only rig/export preset per action, not an export for
+every skin/action combination. The cache includes motions that aren't
+automatically used in house tours (for example, jumps and fight moves).
+New standing-action candidates still have to pass the actor checks; the
+curated locomotion, translating emotes, and transition clips remain in
+their established roles. Previews and products not exposed to the account
+are outside this snapshot.
+
+For a smaller subset, replace `--full-library` with
+`--skins 48 --emotes 96 --pages 5`. Keep the resulting catalog immutable after
+submission. Use a new catalog version and output path to refresh discovery.
 
 An immutable scene ID and the catalog fingerprint determine the random skin,
 emote, and locomotion candidates. Different scenes sample independently;
@@ -100,14 +114,22 @@ python tools/generate_house_tour_dataset.py --out-dir runs/training-v1 \
   --asset-catalog "$ASSETS/catalog.json" --mixamo-pool "$ASSETS/cache" \
   --catalog-sha256 "$CATALOG_SHA"
 python tools/prepare_house_tour_assets.py --catalog /tmp/house-assets/catalog.json \
-  --all-assets \
+  --all-assets --progress-every 25 \
   --cache-dir /tmp/house-assets/cache --local-dir models/mixamo/realistic
 ```
+
+Full-library prep can take a while. If it is interrupted or the token expires,
+refresh the token and rerun **the prep command**, using the same catalog and
+cache. It reuses validated files and retries misses. Prep exits nonzero and
+identifies unresolved assets if Mixamo can list them but refuses their export;
+it does not report them as cached. Add `--offline` to verify the whole cache
+without sending any requests.
 
 Reducing `--count` in a separate output directory is useful for a smoke test.
 To prepare just the first partition of a pinned batch, replace `--all-assets`
 with `--batch-config runs/training-v1/batch.json --partition-index 0`. Prepare
-whatever partitions you intend to run. Do not repoint an existing batch to
+whatever partitions you intend to run. This smaller mode fetches scene draws,
+not the entire library. Do not repoint an existing batch to
 another catalog or overwrite a cached asset.
 
 ## Modal launch and resume
